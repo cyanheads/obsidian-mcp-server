@@ -24,8 +24,9 @@ export interface SectionExtraction {
   /**
    * Every full heading path the target could name, in document order: each
    * heading sharing a bare-leaf target, or each repeat of a delimited target's
-   * resolved path. Present only when more than one heading matched — the read
-   * still returns the first, so this is disclosure, not a new failure mode.
+   * resolved path. Present only when more than one heading matched — when a
+   * bare leaf also matches a top-level heading the read returns that top-level
+   * heading (its first occurrence), otherwise the first match in document order.
    */
   candidates?: string[];
   /**
@@ -291,10 +292,8 @@ interface HeadingWrite {
  * - a heading the note lacks, with `create`: the heading closing the section
  *   of its deepest existing ancestor, where the engines insert it — none
  *   when that section runs to the end of the note or no ancestor exists, since
- *   the engines then insert at the note's end. A path through a repeated
- *   heading resolves to a different ancestor in each engine (2.0 walks each
- *   heading's first occurrence, 1.x takes the last occurrence of the longest
- *   path the note has), so the point is the farther of their two;
+ *   the engines then insert at the note's end. (The service refuses a create
+ *   whose deepest existing ancestor repeats before calling this.)
  * - a heading the note lacks, without `create`: none, since no write goes in.
  *
  * Exact for the range each write reads: a prepend places by the section's
@@ -345,49 +344,8 @@ function writeReach(
     return block?.offset ?? (closingOf(headings, h) ?? heading).start;
   }
   if (!write.create) return;
-  const ends = [
-    firstOccurrenceAncestor(headings, write.path),
-    lastOccurrenceAncestor(paths, write.path),
-  ]
-    .map((ancestor) => (ancestor === undefined ? undefined : closingOf(headings, ancestor)?.start))
-    .filter((end) => end !== undefined);
-  return ends.length > 0 ? Math.max(...ends) : undefined;
-}
-
-/**
- * The heading markdown-patch 2.0 creates the missing heading at `path` under:
- * `path` walked from the top a segment at a time, each step taking the first
- * child of that text of the heading reached so far, until a segment names
- * none. Headings nest at most six deep, so the walk ends within seven steps
- * whatever the length of `path`.
- */
-function firstOccurrenceAncestor(headings: readonly Heading[], path: string): number | undefined {
-  const parents = headingParents(headings);
-  let reached = -1;
-  for (const segment of path.split(HEADING_DELIMITER)) {
-    const child = headings.findIndex((h, i) => parents[i] === reached && h.text === segment);
-    if (child === -1) break;
-    reached = child;
-  }
-  return reached === -1 ? undefined : reached;
-}
-
-/**
- * The heading markdown-patch 1.x creates the missing heading at `path` under:
- * the longest heading path that `path` extends by whole segments, at its last
- * occurrence — the one the 1.x map keys that path to. Each path is compared
- * once, so the search is linear in the paths' length and in `path`'s.
- */
-function lastOccurrenceAncestor(paths: readonly string[], path: string): number | undefined {
-  let found: number | undefined;
-  let length = -1;
-  paths.forEach((candidate, i) => {
-    if (candidate.length >= length && path.startsWith(`${candidate}${HEADING_DELIMITER}`)) {
-      found = i;
-      length = candidate.length;
-    }
-  });
-  return found;
+  const ancestor = deepestAncestor(paths, write.path);
+  return ancestor === undefined ? undefined : closingOf(headings, ancestor.index)?.start;
 }
 
 /**
@@ -893,18 +851,20 @@ function walkSegments(headings: readonly Heading[], parts: readonly string[]): n
 }
 
 /**
- * Match a heading by "::"-delimited hierarchy. A target carrying the delimiter
- * resolves by exact full path first, so every document-map locator reads back
- * as itself; failing that, the segments walk the hierarchy, which lets a path
- * that skips a level (`Top::Child` for `Top::::Child`) still resolve. Empty
- * segments are kept — they name untitled headings. A single-segment target
- * matches a leaf at any depth and resolves to the first such heading.
+ * Match a heading by "::"-delimited hierarchy or bare leaf name. Every target
+ * resolves by exact full path first — so every document-map locator reads back
+ * as itself and a bare leaf matching a top-level heading reads that top-level
+ * heading (matching the write-side `#expandHeadingLeaf` rule); failing that,
+ * the segments walk the hierarchy, which matches a bare leaf to the first
+ * nested heading in document order and lets a delimited path that skips an
+ * untitled level (`Top::Child` for `Top::::Child`) still resolve. Empty
+ * segments are kept — they name untitled headings.
  *
  * The resolution is reported back in `sectionTarget`. When the read could have
- * meant another heading, `candidates` lists every full path it could name: for
- * a bare leaf, each heading sharing that text; for a delimited target, each
- * occurrence of the resolved path when that path repeats in the note. Which
- * heading wins never changes.
+ * meant another heading, `candidates` lists every full path it could name in
+ * document order: for a bare leaf, each heading sharing that text; for a
+ * delimited target, each occurrence of the resolved path when that path
+ * repeats in the note.
  */
 function extractHeading(content: string, target: string): SectionExtraction {
   const parts = target.split(HEADING_DELIMITER).map((p) => p.trim());
@@ -917,7 +877,7 @@ function extractHeading(content: string, target: string): SectionExtraction {
   const headings = scanHeadings(content);
   const paths = headingPaths(headings);
 
-  const exact = qualified ? paths.indexOf(parts.join(HEADING_DELIMITER)) : -1;
+  const exact = paths.indexOf(parts.join(HEADING_DELIMITER));
   const matched = exact >= 0 ? exact : walkSegments(headings, parts);
   const hit = headings[matched];
   const resolved = paths[matched];

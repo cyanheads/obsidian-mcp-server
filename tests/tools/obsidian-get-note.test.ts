@@ -752,6 +752,82 @@ describe('obsidian_get_note / section heading resolution', () => {
     expect(text).toContain('*Resolved:* Overview::Alpha::Shared');
     expect(text).toContain('*Candidates:* Overview::Alpha::Shared, Overview::Beta::Shared');
   });
+
+  it('reads the top-level heading when a bare leaf also matches an earlier nested heading', async () => {
+    mockNote('# A\n## Notes\nnested\n# Notes\ntop\n');
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'section',
+      target: { type: 'path', path: 'Note.md' },
+      section: { type: 'heading', target: 'Notes' },
+    });
+
+    expect(res.isError).toBeFalsy();
+    const structured = res.structuredContent as {
+      notice?: string;
+      result: { candidates?: string[]; sectionTarget?: string; valueText?: string };
+    };
+    expect(structured.result).toMatchObject({
+      sectionTarget: 'Notes',
+      candidates: ['A::Notes', 'Notes'],
+      valueText: '# Notes\ntop',
+    });
+    expect(structured.notice).toBe(
+      'Heading `Notes` is ambiguous — 2 headings share that name; read `Notes`. See `candidates` for the rest.',
+    );
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('*Resolved:* Notes');
+    expect(text).toContain('*Candidates:* A::Notes, Notes');
+    expect(text).toContain('# Notes\ntop');
+  });
+
+  it('discloses ambiguous_section in notice when a top-level heading repeats alongside a nested match', async () => {
+    mockNote('# A\n## Notes\nnested\n# Notes\ntop1\n# Notes\ntop2\n');
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'section',
+      target: { type: 'path', path: 'Note.md' },
+      section: { type: 'heading', target: 'Notes' },
+    });
+
+    expect(res.isError).toBeFalsy();
+    const structured = res.structuredContent as {
+      notice?: string;
+      result: { candidates?: string[]; sectionTarget?: string; valueText?: string };
+    };
+    expect(structured.result).toMatchObject({
+      sectionTarget: 'Notes',
+      candidates: ['A::Notes', 'Notes', 'Notes'],
+      valueText: '# Notes\ntop1',
+    });
+    expect(structured.notice).toContain('read `Notes`');
+    expect(structured.notice).toContain('`Notes` repeats');
+    expect(structured.notice).toContain('ambiguous_section');
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('*Resolved:* Notes');
+    expect(text).toContain('*Candidates:* A::Notes, Notes, Notes');
+    expect(text).toContain('# Notes\ntop1');
+  });
+
+  it('discloses ambiguous_section in notice when the resolved nested path repeats alongside another nested match', async () => {
+    mockNote('# A\n## Notes\nn1\n## Notes\nn2\n# B\n## Notes\nb1\n');
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'section',
+      target: { type: 'path', path: 'Note.md' },
+      section: { type: 'heading', target: 'Notes' },
+    });
+
+    expect(res.isError).toBeFalsy();
+    const structured = res.structuredContent as {
+      notice?: string;
+      result: { candidates?: string[]; sectionTarget?: string; valueText?: string };
+    };
+    expect(structured.result).toMatchObject({
+      sectionTarget: 'A::Notes',
+      candidates: ['A::Notes', 'A::Notes', 'B::Notes'],
+      valueText: '## Notes\nn1',
+    });
+    expect(structured.notice).toContain('`A::Notes` repeats');
+    expect(structured.notice).toContain('ambiguous_section');
+  });
 });
 
 describe('obsidian_get_note / case-insensitive fallback', () => {

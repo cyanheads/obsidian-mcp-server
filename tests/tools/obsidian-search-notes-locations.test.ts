@@ -39,6 +39,7 @@ interface TextHit {
 }
 interface TextResult {
   hits: TextHit[];
+  limit: number;
   mode: 'text';
   nextCursor?: string | undefined;
   totalCount: number;
@@ -83,6 +84,7 @@ function unmerged(notes: SimulatedNote[], query: string, contextLength: number):
   return {
     mode: 'text',
     totalCount: hits.length,
+    limit: 50,
     hits: hits.map((h) => ({
       filename: h.filename,
       matches: h.matches.map((m, i) => {

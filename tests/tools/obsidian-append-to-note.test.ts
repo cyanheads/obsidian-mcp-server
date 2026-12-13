@@ -488,6 +488,36 @@ describe('obsidian_append_to_note (section)', () => {
       data: expect.objectContaining({ reason: 'note_missing' }),
     });
   });
+
+  it('refuses createTargetIfMissing under a repeated ancestor on both surfaces before any PATCH', async () => {
+    const pool = harness.current().pool;
+    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(40));
+    servePluginVersion(pool, '5.2.0');
+    pool
+      .intercept({ path: '/vault/Note.md', method: 'GET' })
+      .reply(200, documentMapV2({ H: {}, [repeatKey('H', 1)]: {} }));
+
+    const res = await runToolContract(obsidianAppendToNote, {
+      target: { type: 'path', path: 'Note.md' },
+      section: { type: 'heading', target: 'H::New' },
+      content: 'y',
+      createTargetIfMissing: true,
+    });
+
+    expect(res.isError).toBe(true);
+    const { error } = res.structuredContent as {
+      error: { code: number; data: { candidates: string[]; path: string; reason: string } };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.Conflict);
+    expect(error.data).toMatchObject({
+      path: 'Note.md',
+      reason: 'ambiguous_section',
+      candidates: ['H', 'H'],
+    });
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain('reason ambiguous_section');
+    expect(text).not.toContain('\u{FC750}');
+  });
 });
 
 describe('obsidian_append_to_note / format()', () => {

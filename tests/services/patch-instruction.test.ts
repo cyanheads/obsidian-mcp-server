@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   canonicalContent,
   flattenDocumentMap,
+  flattenHeadingTreeEntries,
   hasIntegerKey,
   inNoteOrder,
   isIntegerKey,
@@ -242,6 +243,23 @@ describe('v2Instruction', () => {
       expect(out).not.toHaveProperty('createTargetIfMissing');
       expect(out).not.toHaveProperty('rejectIfContentPreexists');
     });
+
+    it('uses headingTarget override on both plain and `within` heading writes, ignored for non-headings', () => {
+      const wire = [repeatKey('H', 1), 'Sub'];
+      expect(v2Instruction(write({ target: 'H::Sub' }), 'y', undefined, wire).target).toEqual(wire);
+      expect(v2Instruction(write({ target: 'H::Sub' }), '- c', -1, wire)).toEqual({
+        targetType: 'heading',
+        target: wire,
+        operation: 'append',
+        scope: 'content',
+        within: -1,
+        content: '\n- c',
+        rejectIfContentPreexists: true,
+      });
+      expect(
+        v2Instruction(write({ targetType: 'block', target: 'b1' }), 'x', undefined, wire).target,
+      ).toBe('b1');
+    });
   });
 });
 
@@ -437,6 +455,28 @@ describe('flattenDocumentMap', () => {
     expect(
       flattenDocumentMap({ version: 'v', frontmatterFields: [], headings, blocks: [] }).headings,
     ).toEqual(['__proto__', '__proto__::x']);
+  });
+});
+
+describe('flattenHeadingTreeEntries', () => {
+  it('pairs each stripped :: path with its raw wire-key segments across repeated and untitled ancestors', () => {
+    expect(
+      flattenHeadingTreeEntries({
+        '': {},
+        [repeatKey('', 1)]: { Sub: {} },
+        H: { Mid: {} },
+        [repeatKey('H', 1)]: { Mid: { Leaf: {} } },
+      }),
+    ).toEqual([
+      { path: '', raw: [''] },
+      { path: '', raw: [repeatKey('', 1)] },
+      { path: '::Sub', raw: [repeatKey('', 1), 'Sub'] },
+      { path: 'H', raw: ['H'] },
+      { path: 'H::Mid', raw: ['H', 'Mid'] },
+      { path: 'H', raw: [repeatKey('H', 1)] },
+      { path: 'H::Mid', raw: [repeatKey('H', 1), 'Mid'] },
+      { path: 'H::Mid::Leaf', raw: [repeatKey('H', 1), 'Mid', 'Leaf'] },
+    ]);
   });
 });
 

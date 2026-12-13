@@ -36,7 +36,7 @@ import type { NoteContext } from './jsonlogic-worker.js';
 import {
   canonicalContent,
   flattenDocumentMap,
-  flattenHeadingTree,
+  flattenHeadingTreeEntries,
   hasIntegerKey,
   inNoteOrder,
   isIntegerKey,
@@ -286,8 +286,7 @@ type ClippedTextHit = TextSearchHit & { totalMatches?: number; truncated?: boole
 
 /** A stored walk's hit list, by the search mode that produced it. */
 type WalkHits =
-  | { hits: StructuredSearchHit[]; mode: 'jsonlogic' }
-  | { hits: ClippedTextHit[]; mode: 'text' };
+  { hits: StructuredSearchHit[]; mode: 'jsonlogic' } | { hits: ClippedTextHit[]; mode: 'text' };
 
 /**
  * A scoped walk's full hit list, kept under `id` for the pages after its
@@ -718,6 +717,7 @@ export class ObsidianService {
     const format = await this.#wireFormat(ctx, safe, instruction);
     const {
       target: resolvedTarget,
+      wireTarget,
       note,
       anchored,
     } = await this.#resolveHeadingTarget(ctx, safe, instruction, format);
@@ -747,10 +747,12 @@ export class ObsidianService {
       this.#refuseDroppedDefinition(safe, resolved, await readNote(), continuation?.within);
     }
     const body = continuation
-      ? v2Instruction(resolved, continuation.content, continuation.within)
+      ? v2Instruction(resolved, continuation.content, continuation.within, wireTarget)
       : v2Instruction(
           resolved,
           await this.#sectionRelativeContent(safe, resolved, content, readNote),
+          undefined,
+          wireTarget,
         );
     await this.#request(ctx, url, {
       method: 'PATCH',
@@ -1641,15 +1643,20 @@ export class ObsidianService {
    * already carry the delimiter pass through unexpanded; non-heading targets
    * skip resolution entirely.
    *
-   * The resolved path must then name exactly one heading. The 1.x map the
-   * PATCH resolves against keys headings by full path, so a path that repeats
-   * in the note is listed once, at its last occurrence — the PATCH would land
-   * on the last repeat while a section read returns the first. A write to a
-   * repeated path is rejected as ambiguous. The count comes from the plugin's
-   * own parse (`#headingIndex`) wherever the plugin serves one, so the map the
-   * PATCH resolves against is also the one that counts its repeats. A note
-   * read for that parse comes back as `note`, for `v1HeadingBody` and the
-   * rest of the write.
+   * The resolved path must then name exactly one heading (or, for a
+   * `createTargetIfMissing` write to a missing heading, have at most one
+   * occurrence of its deepest existing ancestor). The 1.x map keys headings by
+   * full path (last occurrence wins), while 2.0 matches each segment by exact
+   * tree key (where later siblings carry `U+FC750` suffixes). A write to a
+   * repeated path — or a create under a repeated deepest existing ancestor —
+   * is rejected as `ambiguous_section` before any PATCH. For a unique heading
+   * or a create under a unique deepest existing ancestor on 2.0, `wireTarget`
+   * carries the map's disambiguated wire-key segments (plus any missing tail
+   * segments) while `target` stays the plain `::` locator returned to callers.
+   * The count comes from the plugin's own parse (`#headingIndex`) wherever the
+   * plugin serves one, so the map the PATCH resolves against is also the one
+   * that counts its repeats. A note read for that parse comes back as `note`,
+   * for `v1HeadingBody` and the rest of the write.
    *
    * `anchored` is whether the map places the write by a heading the note has:
    * the resolved heading itself, or, for a write that creates it, an existing
@@ -1663,48 +1670,97 @@ export class ObsidianService {
     target: NoteTarget,
     instruction: PatchInstruction,
     format: PatchFormat,
-  ): Promise<{ anchored: boolean; note: string | undefined; target: string }> {
-    if (instruction.targetType !== 'heading')
-      return { target: instruction.target, note: undefined, anchored: false };
-    const { headings, occurrences, note } = await this.#headingIndex(ctx, target, format);
+  ): Promise<{
+    anchored: boolean;
+    note: string | undefined;
+    target: string;
+    wireTarget: string[] | undefined;
+  }> {
+    if (instruction.targetType !== 'heading') {
+      return {
+        target: instruction.target,
+        note: undefined,
+        anchored: false,
+        wireTarget: undefined,
+      };
+    }
+    const { headings, occurrences, note, rawByPath } = await this.#headingIndex(
+      ctx,
+      target,
+      format,
+    );
     const resolved = instruction.target.includes(HEADING_DELIMITER)
       ? instruction.target
       : this.#expandHeadingLeaf(target, instruction.target, headings);
 
     const repeats = occurrences.filter((p) => p === resolved);
-    if (repeats.length <= 1) {
-      const anchored =
-        repeats.length === 1 ||
-        (instruction.createTargetIfMissing === true &&
-          deepestAncestor(occurrences, resolved) !== undefined);
-      return { target: resolved, note, anchored };
+    if (repeats.length === 1) {
+      return { target: resolved, note, anchored: true, wireTarget: rawByPath?.get(resolved) };
+    }
+    if (repeats.length > 1) {
+      const display = displayPath(this.#targetToPath(target));
+      const named =
+        resolved === instruction.target ? `'${resolved}'` : `'${instruction.target}' (${resolved})`;
+      throw conflict(
+        `Heading ${named} occurs ${repeats.length} times in ${display}, so a section write cannot tell which one to edit.`,
+        {
+          path: display,
+          reason: 'ambiguous_section',
+          candidates: repeats,
+          recovery: {
+            hint: `Every heading in \`candidates\` has the same full path, so no section locator picks one. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry. obsidian_get_note with format "section" reads the first occurrence.`,
+          },
+        },
+      );
     }
 
-    const display = displayPath(this.#targetToPath(target));
-    const named =
-      resolved === instruction.target ? `'${resolved}'` : `'${instruction.target}' (${resolved})`;
-    throw conflict(
-      `Heading ${named} occurs ${repeats.length} times in ${display}, so a section write cannot tell which one to edit.`,
-      {
-        path: display,
-        reason: 'ambiguous_section',
-        candidates: repeats,
-        recovery: {
-          hint: `Every heading in \`candidates\` has the same full path, so no section locator picks one. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry. obsidian_get_note with format "section" reads the first occurrence.`,
+    if (instruction.createTargetIfMissing !== true) {
+      return { target: resolved, note, anchored: false, wireTarget: undefined };
+    }
+    const ancestor = deepestAncestor(occurrences, resolved);
+    if (ancestor === undefined) {
+      return { target: resolved, note, anchored: false, wireTarget: undefined };
+    }
+    const ancestorPath = occurrences[ancestor.index] as string;
+    const ancestorRepeats = occurrences.filter((p) => p === ancestorPath);
+    if (ancestorRepeats.length > 1) {
+      const display = displayPath(this.#targetToPath(target));
+      const ancestorLabel = ancestorPath === '' ? '(untitled)' : `'${ancestorPath}'`;
+      throw conflict(
+        `Cannot create heading '${resolved}' in ${display}: its deepest existing ancestor ${ancestorLabel} occurs ${ancestorRepeats.length} times, so a section write cannot tell which one to place it under.`,
+        {
+          path: display,
+          reason: 'ambiguous_section',
+          candidates: ancestorRepeats,
+          recovery: {
+            hint: `Every heading in \`candidates\` has the same full path, so no section locator picks which parent to create under. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry.`,
+          },
         },
-      },
-    );
+      );
+    }
+    const ancestorRaw = rawByPath?.get(ancestorPath);
+    const tail = resolved
+      .slice(ancestorPath.length + HEADING_DELIMITER.length)
+      .split(HEADING_DELIMITER);
+    return {
+      target: resolved,
+      note,
+      anchored: true,
+      wireTarget: ancestorRaw ? [...ancestorRaw, ...tail] : undefined,
+    };
   }
 
   /**
    * The note's heading paths as the plugin parses them, in one request:
    * `headings` lists each distinct path the way the 1.x document map does
-   * (what a leaf expands against), and `occurrences` lists every heading,
-   * repeats included (what the repeat count reads).
+   * (what a leaf expands against), `occurrences` lists every heading, repeats
+   * included (what the repeat count reads), and on 2.0 `rawByPath` maps each
+   * path to its raw wire-key segments (carrying any `U+FC750` occurrence
+   * suffixes on repeated ancestors).
    *
-   * On 2.0 both come from the document map, whose tree keeps a key per repeat;
-   * flattened with the repeat suffixes stripped and collapsed, it is the 1.x
-   * `headings` array exactly, since both formats read the same parser's
+   * On 2.0 all three come from the document map, whose tree keeps a key per
+   * repeat; flattened with the repeat suffixes stripped and collapsed, it is
+   * the 1.x `headings` array exactly, since both formats read the same parser's
    * top-level heading tokens. Plugin v4.x serves only the 1.x array, which
    * cannot count repeats, so there the note body is fetched and scanned
    * locally (`listHeadingPaths`), which finds headings with the same `marked`
@@ -1719,7 +1775,12 @@ export class ObsidianService {
     ctx: Context,
     target: NoteTarget,
     format: PatchFormat,
-  ): Promise<{ headings: string[]; note?: string; occurrences: string[] }> {
+  ): Promise<{
+    headings: string[];
+    note?: string;
+    occurrences: string[];
+    rawByPath?: Map<string, string[]>;
+  }> {
     const url = this.#targetToPath(target);
     if (format === '1') {
       const map = await this.#fetchDocumentMap<DocumentMap>(ctx, url, format);
@@ -1728,12 +1789,19 @@ export class ObsidianService {
       return { headings: inNoteOrder(map.headings, occurrences), note: content, occurrences };
     }
     const map = await this.#fetchDocumentMap<RawDocumentMapV2>(ctx, url, format);
-    const flat = flattenHeadingTree(map.headings);
+    const entries = flattenHeadingTreeEntries(map.headings);
+    const flat = entries.map((e) => e.path);
+    const rawByPath = new Map<string, string[]>();
+    for (const { path, raw } of entries) {
+      if (!rawByPath.has(path)) rawByPath.set(path, raw);
+    }
     const distinct = (paths: string[]) => [...new Set(paths)].filter(Boolean);
-    if (!hasIntegerKey(map.headings)) return { headings: distinct(flat), occurrences: flat };
+    if (!hasIntegerKey(map.headings)) {
+      return { headings: distinct(flat), occurrences: flat, rawByPath };
+    }
     const { content } = await this.#rawGetNoteJson(ctx, target);
     const occurrences = inNoteOrder(flat, listHeadingPaths(content));
-    return { headings: distinct(occurrences), note: content, occurrences };
+    return { headings: distinct(occurrences), note: content, occurrences, rawByPath };
   }
 
   /**
@@ -2011,15 +2079,24 @@ export class ObsidianService {
   }
 
   /** The budget one call's requests share: {@link CALL_DEADLINE_MS}, or the request timeout when that is longer. */
-  get #callBudgetMs(): number {
+  get callBudgetMs(): number {
     return Math.max(CALL_DEADLINE_MS, this.#config.requestTimeoutMs);
+  }
+
+  /**
+   * What is left of `ctx`'s call budget, in ms, without arming the clock when
+   * no upstream request has started for `ctx` yet.
+   */
+  callRemainingMs(ctx: Context): number {
+    const deadline = this.#callDeadlines.get(ctx);
+    return deadline === undefined ? this.callBudgetMs : deadline - Date.now();
   }
 
   /** What is left of `ctx`'s call budget, in ms, arming it on the call's first request. */
   #callRemainingMs(ctx: Context): number {
     let deadline = this.#callDeadlines.get(ctx);
     if (deadline === undefined) {
-      deadline = Date.now() + this.#callBudgetMs;
+      deadline = Date.now() + this.callBudgetMs;
       this.#callDeadlines.set(ctx, deadline);
     }
     return deadline - Date.now();
@@ -2036,7 +2113,7 @@ export class ObsidianService {
     const message =
       bound === 'request'
         ? `The Obsidian Local REST API did not respond within ${this.#config.requestTimeoutMs / 1000} s.`
-        : `This call's requests to the Obsidian Local REST API did not finish within its ${this.#callBudgetMs / 1000} s budget.`;
+        : `This call's requests to the Obsidian Local REST API did not finish within its ${this.callBudgetMs / 1000} s budget.`;
     return timeout(
       message,
       {

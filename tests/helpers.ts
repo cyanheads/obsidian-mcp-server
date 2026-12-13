@@ -112,6 +112,7 @@ export function makeTestConfig(overrides: Partial<ServerConfig> = {}): ServerCon
     denyPaths: undefined,
     readOnly: false,
     deleteElicitation: false,
+    clampLimits: true,
     ...overrides,
   };
 }

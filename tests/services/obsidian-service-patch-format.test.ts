@@ -1793,3 +1793,353 @@ describe('a heading write below a repeated link definition', () => {
     });
   });
 });
+
+describe('repeated ancestor headings (#181)', () => {
+  const DUPLICATE_MARKER = '\u{FC750}';
+
+  function serveV1(headings: string[], content: string): void {
+    servePluginVersion(pool, '4.2.0');
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, { headings, blocks: [], frontmatterFields: [] });
+    serveNote(content);
+  }
+
+  describe('markdown-patch 2.0 on Local REST API 5.x', () => {
+    it('sends the map’s disambiguated ancestor key for a unique heading under a repeated ancestor', async () => {
+      const reads = { map: 0, note: 0 };
+      servePluginVersion(pool, '5.2.0');
+      for (let i = 0; i < 2; i++) {
+        pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply((opts) => {
+          if (lower(opts.headers).accept === MAP_ACCEPT) {
+            reads.map++;
+            return {
+              statusCode: 200,
+              data: documentMapV2({ H: {}, [repeatKey('H', 1)]: { Sub: {} } }),
+            };
+          }
+          reads.note++;
+          return { statusCode: 200, data: noteJson('N.md', '# H\nfirst\n# H\n## Sub\nx\n') };
+        });
+      }
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(ctx, NOTE, 'y', heading('H::Sub'));
+
+      expect(resolved).toBe('H::Sub');
+      expect(resolved).not.toContain(DUPLICATE_MARKER);
+      expect(reads).toEqual({ map: 1, note: 1 });
+      expect(patches).toHaveLength(1);
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual([repeatKey('H', 1), 'Sub']);
+    });
+
+    it('edits the existing heading under a repeated ancestor when createTargetIfMissing is true', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: {}, [repeatKey('H', 1)]: { Sub: {} } });
+      serveNote('# H\nfirst\n# H\n## Sub\nx\n');
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(
+        ctx,
+        NOTE,
+        'y',
+        heading('H::Sub', { createTargetIfMissing: true }),
+      );
+
+      expect(resolved).toBe('H::Sub');
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual([repeatKey('H', 1), 'Sub']);
+    });
+
+    it('expands a bare leaf under a repeated ancestor and sends its disambiguated key', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: {}, [repeatKey('H', 1)]: { Sub: {} } });
+      serveNote('# H\nfirst\n# H\n## Sub\nx\n');
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(ctx, NOTE, 'y', heading('Sub'));
+
+      expect(resolved).toBe('H::Sub');
+      expect(resolved).not.toContain(DUPLICATE_MARKER);
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual([repeatKey('H', 1), 'Sub']);
+    });
+
+    it('sends the disambiguated empty key for a unique heading under a repeated untitled heading', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ '': {}, [repeatKey('', 1)]: { Sub: {} } });
+      serveNote('#\nfirst\n#\n## Sub\nx\n');
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(ctx, NOTE, 'y', heading('::Sub'));
+
+      expect(resolved).toBe('::Sub');
+      expect(resolved).not.toContain(DUPLICATE_MARKER);
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual([repeatKey('', 1), 'Sub']);
+    });
+
+    it('handles multi-level repeated ancestors (H::Mid::Sub)', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({
+        H: { Mid: {} },
+        [repeatKey('H', 1)]: { Mid: { Sub: {} } },
+      });
+      serveNote('# H\n## Mid\n# H\n## Mid\n### Sub\nx\n');
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(ctx, NOTE, 'y', heading('H::Mid::Sub'));
+
+      expect(resolved).toBe('H::Mid::Sub');
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual([
+        repeatKey('H', 1),
+        'Mid',
+        'Sub',
+      ]);
+    });
+
+    it('carries the disambiguated ancestor key onto 2.0 list continuations (`within`)', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: {}, [repeatKey('H', 1)]: { Sub: {} } });
+      serveNote('# H\nfirst\n# H\n## Sub\n- one\n- two\n');
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(ctx, NOTE, '- three', heading('H::Sub'));
+
+      expect(resolved).toBe('H::Sub');
+      expect(instructionOf(patches[0] as DispatchOpts)).toEqual({
+        targetType: 'heading',
+        target: [repeatKey('H', 1), 'Sub'],
+        operation: 'append',
+        scope: 'content',
+        within: -1,
+        content: '\n- three',
+        rejectIfContentPreexists: true,
+      });
+    });
+
+    it('creates a missing tail under a unique deepest ancestor behind a repeated parent, with sectionLevel re-leveling', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: {}, [repeatKey('H', 1)]: { Sub: {} } });
+      serveNote('# H\nfirst\n# H\n## Sub\nx\n');
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(
+        ctx,
+        NOTE,
+        '#### Child\nbody\n',
+        heading('H::Sub::New', { createTargetIfMissing: true }),
+      );
+
+      expect(resolved).toBe('H::Sub::New');
+      expect(resolved).not.toContain(DUPLICATE_MARKER);
+      expect(instructionOf(patches[0] as DispatchOpts)).toEqual({
+        targetType: 'heading',
+        target: [repeatKey('H', 1), 'Sub', 'New'],
+        operation: 'append',
+        content: '# Child\nbody\n',
+        createTargetIfMissing: true,
+        rejectIfContentPreexists: true,
+      });
+    });
+
+    it('preserves disambiguated raw path when the note also has an integer-like heading', async () => {
+      const reads = { map: 0, note: 0 };
+      servePluginVersion(pool, '5.2.0');
+      for (let i = 0; i < 2; i++) {
+        pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply((opts) => {
+          if (lower(opts.headers).accept === MAP_ACCEPT) {
+            reads.map++;
+            return {
+              statusCode: 200,
+              data: documentMapV2({ '2025': {}, [repeatKey('2025', 1)]: { Sub: {} } }),
+            };
+          }
+          reads.note++;
+          return { statusCode: 200, data: noteJson('N.md', '# 2025\nfirst\n# 2025\n## Sub\nx\n') };
+        });
+      }
+      const patches = capturePatches();
+
+      const resolved = await service.patchNote(ctx, NOTE, 'y', heading('2025::Sub'));
+
+      expect(resolved).toBe('2025::Sub');
+      expect(reads).toEqual({ map: 1, note: 1 });
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual([
+        repeatKey('2025', 1),
+        'Sub',
+      ]);
+    });
+
+    it('refuses createTargetIfMissing when the deepest existing ancestor repeats (H::New), before any PATCH', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: {}, [repeatKey('H', 1)]: {} });
+      // No note GET and no PATCH intercept — reaching either fails the test.
+
+      const err = await rejectionOf(
+        service.patchNote(ctx, NOTE, 'y', heading('H::New', { createTargetIfMissing: true })),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.Conflict);
+      expect(err.message).not.toContain(DUPLICATE_MARKER);
+      expect(err.data).toMatchObject({
+        path: 'N.md',
+        reason: 'ambiguous_section',
+        candidates: ['H', 'H'],
+      });
+    });
+
+    it('refuses createTargetIfMissing when a nested deepest existing ancestor repeats (H::Mid::New)', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({
+        H: { Mid: {} },
+        [repeatKey('H', 1)]: { Mid: {} },
+      });
+
+      const err = await rejectionOf(
+        service.patchNote(ctx, NOTE, 'y', heading('H::Mid::New', { createTargetIfMissing: true })),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.Conflict);
+      expect(err.data).toMatchObject({
+        path: 'N.md',
+        reason: 'ambiguous_section',
+        candidates: ['H::Mid', 'H::Mid'],
+      });
+    });
+
+    it('refuses createTargetIfMissing under repeated untitled headings (::New)', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ '': {}, [repeatKey('', 1)]: {} });
+
+      const err = await rejectionOf(
+        service.patchNote(ctx, NOTE, 'y', heading('::New', { createTargetIfMissing: true })),
+      );
+
+      expect(err.code).toBe(JsonRpcErrorCode.Conflict);
+      expect(err.data).toMatchObject({
+        path: 'N.md',
+        reason: 'ambiguous_section',
+        candidates: ['', ''],
+      });
+    });
+
+    it('leaves unique first-occurrence ancestor unchanged', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: { Sub: {} }, [repeatKey('H', 1)]: {} });
+      serveNote('# H\n## Sub\nfirst\n# H\nsecond\n');
+      const patches = capturePatches();
+
+      await expect(service.patchNote(ctx, NOTE, 'y', heading('H::Sub'))).resolves.toBe('H::Sub');
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual(['H', 'Sub']);
+    });
+
+    it('leaves a missing path without createTargetIfMissing reaching PATCH (section_target_missing)', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: {}, [repeatKey('H', 1)]: {} });
+      pool.intercept({ path: '/vault/N.md', method: 'PATCH' }).reply(404, {
+        errorCode: 40400,
+        message: 'Not Found\ncould not resolve heading target ["H","New"]',
+      });
+
+      await expect(service.patchNote(ctx, NOTE, 'y', heading('H::New'))).rejects.toMatchObject({
+        data: { reason: 'section_target_missing' },
+      });
+    });
+
+    it('leaves a create with no existing ancestor unchanged', async () => {
+      servePluginVersion(pool, '5.2.0');
+      serveMapV2({ H: {}, [repeatKey('H', 1)]: {} });
+      const patches = capturePatches();
+
+      await expect(
+        service.patchNote(ctx, NOTE, 'y', heading('Fresh::New', { createTargetIfMissing: true })),
+      ).resolves.toBe('Fresh::New');
+      expect(instructionOf(patches[0] as DispatchOpts).target).toEqual(['Fresh', 'New']);
+    });
+  });
+
+  describe('markdown-patch 1.x on Local REST API 4.x', () => {
+    it('edits a unique heading under a repeated ancestor (H::Sub and H::Sub::New)', async () => {
+      serveV1(['H', 'H::Sub'], '# H\nfirst\n# H\n## Sub\nx\n');
+      const patches = capturePatches();
+
+      await expect(service.patchNote(ctx, NOTE, 'y', heading('H::Sub'))).resolves.toBe('H::Sub');
+      expect(decodeURIComponent(lower(patches[0]?.headers ?? {}).target ?? '')).toBe('H::Sub');
+
+      pool
+        .intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(200, { headings: ['H', 'H::Sub'], blocks: [], frontmatterFields: [] });
+      serveNote('# H\nfirst\n# H\n## Sub\nx\n');
+
+      await expect(
+        service.patchNote(ctx, NOTE, 'y', heading('H::Sub::New', { createTargetIfMissing: true })),
+      ).resolves.toBe('H::Sub::New');
+      expect(decodeURIComponent(lower(patches[1]?.headers ?? {}).target ?? '')).toBe('H::Sub::New');
+    });
+
+    it('supports bare leaf and untitled repeated ancestor (::Sub) on 1.x', async () => {
+      serveV1(['::Sub'], '#\nfirst\n#\n## Sub\nx\n');
+      const patches = capturePatches();
+
+      await expect(service.patchNote(ctx, NOTE, 'y', heading('Sub'))).resolves.toBe('::Sub');
+      expect(decodeURIComponent(lower(patches[0]?.headers ?? {}).target ?? '')).toBe('::Sub');
+    });
+
+    it('refuses createTargetIfMissing when the deepest existing ancestor repeats (ATX and setext), before any PATCH', async () => {
+      serveV1(['H'], '# H\nfirst\n# H\nsecond\n');
+
+      const atxErr = await rejectionOf(
+        service.patchNote(ctx, NOTE, 'y', heading('H::New', { createTargetIfMissing: true })),
+      );
+      expect(atxErr.code).toBe(JsonRpcErrorCode.Conflict);
+      expect(atxErr.data).toMatchObject({
+        path: 'N.md',
+        reason: 'ambiguous_section',
+        candidates: ['H', 'H'],
+      });
+
+      pool
+        .intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(200, { headings: ['H', 'H::Mid'], blocks: [], frontmatterFields: [] });
+      serveNote('H\n=\n\nMid\n---\n\nH\n=\n\nMid\n---\n');
+
+      const setextErr = await rejectionOf(
+        service.patchNote(ctx, NOTE, 'y', heading('H::Mid::New', { createTargetIfMissing: true })),
+      );
+      expect(setextErr.code).toBe(JsonRpcErrorCode.Conflict);
+      expect(setextErr.data).toMatchObject({
+        path: 'N.md',
+        reason: 'ambiguous_section',
+        candidates: ['H::Mid', 'H::Mid'],
+      });
+    });
+
+    it('applies the same repeated-ancestor rules to 5.x table-row heading writes (which route through 1.x)', async () => {
+      servePluginVersion(pool, '5.2.0');
+      pool
+        .intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(200, { headings: ['H', 'H::Sub'], blocks: [], frontmatterFields: [] });
+      serveNote('# H\nfirst\n# H\n## Sub\n| a |\n| - |\n| 1 |\n');
+      const patches = capturePatches();
+
+      await expect(
+        service.patchNote(ctx, NOTE, '[["2"]]', heading('H::Sub', { contentType: 'json' })),
+      ).resolves.toBe('H::Sub');
+      expect(decodeURIComponent(lower(patches[0]?.headers ?? {}).target ?? '')).toBe('H::Sub');
+
+      pool
+        .intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(200, { headings: ['H'], blocks: [], frontmatterFields: [] });
+      serveNote('# H\nfirst\n# H\nsecond\n');
+      await expect(
+        service.patchNote(
+          ctx,
+          NOTE,
+          '[["2"]]',
+          heading('H::New', { contentType: 'json', createTargetIfMissing: true }),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'ambiguous_section', candidates: ['H', 'H'] },
+      });
+    });
+  });
+});

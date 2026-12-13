@@ -7,7 +7,7 @@
  * `/tags/` payload in upstream order, or under OBSIDIAN_READ_PATHS or
  * OBSIDIAN_DENY_PATHS the tags of readable notes in order of first
  * appearance. The tool shapes the same
- * payload for an LLM caller — count-descending, capped, filterable — and that
+ * payload for an LLM caller — count-descending, paginated, filterable — and that
  * shaping deliberately lives in the tool handler rather than the shared
  * service call both make.
  * @module mcp-server/resources/definitions/obsidian-tags.resource
@@ -19,7 +19,7 @@ import { getObsidianService } from '@/services/obsidian/obsidian-service.js';
 export const obsidianTags = resource('obsidian://tags', {
   name: 'obsidian-tags',
   description:
-    'All tags found in the Obsidian vault, with usage counts, unsorted and uncapped — a full snapshot. When OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS is set, only tags carried by readable notes. Includes hierarchical parents (e.g. `work` for `work/tasks`). Use the `obsidian_list_tags` tool for a count-ranked, capped, filterable view.',
+    'All tags found in the Obsidian vault, with usage counts, unsorted and uncapped — a full snapshot. When OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS is set, only tags carried by readable notes. Includes hierarchical parents (e.g. `work` for `work/tasks`). Use the `obsidian_list_tags` tool for a count-ranked, paginated, filterable view.',
   mimeType: 'application/json',
   params: z.object({}),
   output: z.object({

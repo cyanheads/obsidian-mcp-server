@@ -152,6 +152,11 @@ const ServerConfigSchema = z.object({
     .describe(
       'When true, `obsidian_delete_note` asks the user to confirm each delete through an elicitation round, and HTTP startup requires a stateful session (MCP_SESSION_MODE=stateless is refused) unless OBSIDIAN_READ_ONLY=true, which disables the tool. Defaults to false: the delete runs on the first call, bounded by OBSIDIAN_WRITE_PATHS and OBSIDIAN_READ_ONLY.',
     ),
+  clampLimits: envBoolean
+    .default(true)
+    .describe(
+      'When true (default), `limit` values above a tool cap on `obsidian_search_notes`, `obsidian_list_notes`, and `obsidian_list_tags` are clamped to the cap with an `enrichment.notice` rather than rejected at schema validation. Set to false to restore strict `.max(cap)` rejection.',
+    ),
   omnisearchUrl: z
     .string()
     .url()
@@ -177,6 +182,7 @@ export function getServerConfig(): ServerConfig {
     denyPaths: 'OBSIDIAN_DENY_PATHS',
     readOnly: 'OBSIDIAN_READ_ONLY',
     deleteElicitation: 'OBSIDIAN_DELETE_ELICITATION',
+    clampLimits: 'OBSIDIAN_CLAMP_LIMITS',
     omnisearchUrl: 'OBSIDIAN_OMNISEARCH_URL',
   });
   return _config;

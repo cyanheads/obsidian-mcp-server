@@ -23,6 +23,7 @@ function cfg(overrides: Partial<ServerConfig> = {}): ServerConfig {
     denyPaths: undefined,
     readOnly: false,
     deleteElicitation: false,
+    clampLimits: true,
     ...overrides,
   };
 }

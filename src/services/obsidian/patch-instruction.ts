@@ -122,7 +122,11 @@ export type Within = 0 | -1;
 /**
  * The markdown-patch 2.0 instruction for a section write. `content` is the
  * payload as it should reach the engine: for a heading target, already carrying
- * section-relative heading levels (see `relativeHeadingLevels`).
+ * section-relative heading levels (see `relativeHeadingLevels`). When
+ * `headingTarget` is supplied for a heading target, it overrides
+ * `p.target.split('::')` so a path through a repeated ancestor carries the
+ * 2.0 map's raw wire-key segments (with `U+FC750` occurrence suffixes) while
+ * `p.target` stays the plain `::` locator returned to callers.
  *
  * The payload rides in the carrier the target reads. Frontmatter takes a JSON
  * `value` — the parsed literal under `contentType: "json"`, the text itself
@@ -146,6 +150,7 @@ export function v2Instruction(
   p: PatchInstruction,
   content: string,
   within?: Within,
+  headingTarget?: readonly string[],
 ): V2Instruction {
   const json = p.contentType === 'json';
   const payload =
@@ -162,7 +167,12 @@ export function v2Instruction(
             };
   return {
     targetType: p.targetType,
-    target: p.targetType === 'heading' ? p.target.split(HEADING_DELIMITER) : p.target,
+    target:
+      p.targetType === 'heading'
+        ? headingTarget
+          ? [...headingTarget]
+          : p.target.split(HEADING_DELIMITER)
+        : p.target,
     operation: p.operation,
     ...payload,
     ...(p.createTargetIfMissing && within === undefined ? { createTargetIfMissing: true } : {}),
@@ -204,8 +214,7 @@ function asTableRows(value: unknown): unknown {
 
 /** Heading content rewritten to 2.0's section-relative levels, or the heading that cannot be. */
 export type RelativeLevels =
-  | { ok: true; content: string }
-  | { ok: false; heading: string; level: number };
+  { ok: true; content: string } | { ok: false; heading: string; level: number };
 
 /**
  * Rewrite heading content from the absolute `#` levels a caller writes to the
@@ -246,17 +255,39 @@ export interface RawDocumentMapV2 {
   version: string;
 }
 
+/** One heading in a markdown-patch 2.0 tree: its plain `::` locator and its raw wire-key segments. */
+export interface HeadingTreeEntry {
+  path: string;
+  raw: string[];
+}
+
+/**
+ * Every heading in a markdown-patch 2.0 heading tree, in tree order, one entry
+ * per occurrence, pairing its plain `::`-joined path (repeat suffixes stripped)
+ * with the raw wire-key segments the tree keys it under. A top-level untitled
+ * heading has `path: ""`, and its children read `::Child`, as the 1.x map
+ * writes them.
+ */
+export function flattenHeadingTreeEntries(
+  tree: HeadingTree,
+  parent?: string,
+  rawParent: readonly string[] = [],
+): HeadingTreeEntry[] {
+  return Object.entries(tree).flatMap(([key, children]) => {
+    const text = key.replace(DUPLICATE_SUFFIX, '');
+    const path = parent === undefined ? text : `${parent}${HEADING_DELIMITER}${text}`;
+    const raw = [...rawParent, key];
+    return [{ path, raw }, ...flattenHeadingTreeEntries(children, path, raw)];
+  });
+}
+
 /**
  * Every heading in a markdown-patch 2.0 heading tree as its `::`-joined full
  * path, in tree order, one entry per occurrence. A top-level untitled heading
  * is `""`, and its children read `::Child`, as the 1.x map writes them.
  */
 export function flattenHeadingTree(tree: HeadingTree, parent?: string): string[] {
-  return Object.entries(tree).flatMap(([key, children]) => {
-    const text = key.replace(DUPLICATE_SUFFIX, '');
-    const path = parent === undefined ? text : `${parent}${HEADING_DELIMITER}${text}`;
-    return [path, ...flattenHeadingTree(children, path)];
-  });
+  return flattenHeadingTreeEntries(tree, parent).map((entry) => entry.path);
 }
 
 /**

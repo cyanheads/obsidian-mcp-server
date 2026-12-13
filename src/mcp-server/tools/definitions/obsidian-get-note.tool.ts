@@ -110,7 +110,7 @@ export const obsidianGetNote = tool('obsidian_get_note', {
               .array(z.string())
               .optional()
               .describe(
-                'Every full heading path `section.target` could name, in document order: each heading sharing a bare leaf name, or each repeat of a full path that occurs more than once in the note (the strings are then identical). Present only when more than one heading matched; the read still returns the first. Same field the write tools carry as `ambiguous_section` error data — re-issue with a distinct path from this list to pin the section.',
+                'Every full heading path `section.target` could name, in document order: each heading sharing a bare leaf name, or each repeat of a full path that occurs more than once in the note (the strings are then identical). Present only when more than one heading matched; when a bare leaf also matches a top-level heading the read returns that top-level heading (its first occurrence), otherwise the first match in document order. Same field the write tools carry as `ambiguous_section` error data — re-issue with a distinct path from this list to pin the section.',
               ),
             valueText: z
               .string()
@@ -324,8 +324,14 @@ export const obsidianGetNote = tool('obsidian_get_note', {
     }
     const { candidates, sectionTarget, value } = extracted;
     if (candidates) {
-      const repeatedPath = candidates.every((c) => c === sectionTarget);
-      const headingNotice = `Heading ${inlineCode(input.section.target)} is ambiguous — ${candidates.length} headings share that name; read ${inlineCode(String(sectionTarget))}. See \`candidates\` for the rest.${repeatedPath ? ' Every one has the same full path, so the write tools reject it with `ambiguous_section`.' : ''}`;
+      const resolvedMatches = candidates.filter((c) => c === sectionTarget).length;
+      const repeatNote =
+        resolvedMatches === candidates.length
+          ? ' Every one has the same full path, so the write tools reject it with `ambiguous_section`.'
+          : resolvedMatches > 1
+            ? ` The path ${inlineCode(String(sectionTarget))} repeats in this note, so the write tools reject it with \`ambiguous_section\`.`
+            : '';
+      const headingNotice = `Heading ${inlineCode(input.section.target)} is ambiguous — ${candidates.length} headings share that name; read ${inlineCode(String(sectionTarget))}. See \`candidates\` for the rest.${repeatNote}`;
       ctx.enrich.notice(caseNotice ? `${caseNotice} ${headingNotice}` : headingNotice);
     }
     return {
@@ -386,12 +392,11 @@ export const obsidianGetNote = tool('obsidian_get_note', {
       return [{ type: 'text', text: lines.join('\n') }];
     }
     // valueText: heading/block sections (note body, raw); valueJson: frontmatter sections.
-    const value =
-      result.valueText !== undefined
-        ? result.valueText
-        : result.valueJson !== undefined
-          ? blockValue(result.valueJson)
-          : '_(empty)_';
+    // Rendered independently on presence so format-parity sees both optional fields.
+    const values: string[] = [];
+    if (result.valueText !== undefined) values.push(result.valueText);
+    if (result.valueJson !== undefined) values.push(blockValue(result.valueJson));
+    const value = values.length > 0 ? values.join('\n\n') : '_(empty)_';
     const lines = [
       header,
       `*Section:* ${result.section.type} → ${escapeMarkdownInline(result.section.target)}`,

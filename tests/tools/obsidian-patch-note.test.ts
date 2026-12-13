@@ -489,5 +489,73 @@ describe('obsidian_patch_note', () => {
       expect(text).toContain('not a table');
       expect(text).not.toContain('row writes require');
     });
+
+    it('edits a unique heading under a repeated ancestor without leaking U+FC750 to either surface', async () => {
+      const pool = harness.current().pool;
+      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(40));
+      servePluginVersion(pool, '5.2.0');
+      pool
+        .intercept({ path: '/vault/Note.md', method: 'GET' })
+        .reply(200, documentMapV2({ H: {}, [repeatKey('H', 1)]: { Sub: {} } }));
+      pool
+        .intercept({ path: '/vault/Note.md', method: 'GET' })
+        .reply(200, noteJson('Note.md', '# H\nfirst\n# H\n## Sub\nx\n'));
+      let wireTarget: unknown;
+      pool.intercept({ path: '/vault/Note.md', method: 'PATCH' }).reply((opts) => {
+        wireTarget = instructionOf(opts).target;
+        return { statusCode: 200, data: '' };
+      });
+      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(44));
+
+      const res = await runToolContract(obsidianPatchNote, {
+        target: { type: 'path', path: 'Note.md' },
+        section: { type: 'heading', target: 'H::Sub' },
+        operation: 'append',
+        content: 'y',
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(wireTarget).toEqual([repeatKey('H', 1), 'Sub']);
+      expect(res.structuredContent).toMatchObject({
+        path: 'Note.md',
+        section: { type: 'heading', target: 'H::Sub' },
+      });
+      expect(JSON.stringify(res.structuredContent)).not.toContain('\u{FC750}');
+      const text = textOf(res);
+      expect(text).toContain('heading → H::Sub');
+      expect(text).not.toContain('\u{FC750}');
+    });
+
+    it('refuses createTargetIfMissing under a repeated ancestor on both surfaces before any PATCH', async () => {
+      const pool = harness.current().pool;
+      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(40));
+      servePluginVersion(pool, '5.2.0');
+      pool
+        .intercept({ path: '/vault/Note.md', method: 'GET' })
+        .reply(200, documentMapV2({ H: {}, [repeatKey('H', 1)]: {} }));
+
+      const res = await runToolContract(obsidianPatchNote, {
+        target: { type: 'path', path: 'Note.md' },
+        section: { type: 'heading', target: 'H::New' },
+        operation: 'append',
+        content: 'y',
+        patchOptions: { createTargetIfMissing: true },
+      });
+
+      expect(res.isError).toBe(true);
+      const { error } = res.structuredContent as {
+        error: { code: number; data: { candidates: string[]; path: string; reason: string } };
+      };
+      expect(error.code).toBe(JsonRpcErrorCode.Conflict);
+      expect(error.data).toMatchObject({
+        path: 'Note.md',
+        reason: 'ambiguous_section',
+        candidates: ['H', 'H'],
+      });
+      expect(JSON.stringify(res.structuredContent)).not.toContain('\u{FC750}');
+      const text = textOf(res);
+      expect(text).toContain('reason ambiguous_section');
+      expect(text).not.toContain('\u{FC750}');
+    });
   });
 });

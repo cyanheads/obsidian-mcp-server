@@ -210,6 +210,75 @@ describe('extractSection / heading resolution', () => {
       expect(out.candidates).toEqual(writeSideMatches);
     });
   });
+
+  describe('bare heading alignment with writes (#182)', () => {
+    it('prefers a later top-level ATX heading over an earlier nested heading and lists all in document order', () => {
+      const md = '# A\n## Notes\nnested\n# Notes\ntop\n';
+      const out = extractSection(note(md), { type: 'heading', target: 'Notes' });
+      expect(out.value).toBe('# Notes\ntop');
+      expect(out.sectionTarget).toBe('Notes');
+      expect(out.candidates).toEqual(['A::Notes', 'Notes']);
+    });
+
+    it('prefers an earlier top-level heading over a later nested heading and lists all in document order', () => {
+      const md = '# Notes\ntop\n# A\n## Notes\nnested\n';
+      const out = extractSection(note(md), { type: 'heading', target: 'Notes' });
+      expect(out.value).toBe('# Notes\ntop');
+      expect(out.sectionTarget).toBe('Notes');
+      expect(out.candidates).toEqual(['Notes', 'A::Notes']);
+    });
+
+    it('prefers a later top-level setext heading over an earlier nested heading', () => {
+      const md = '# A\n## Notes\nnested\n\nNotes\n=====\ntop\n';
+      const out = extractSection(note(md), { type: 'heading', target: 'Notes' });
+      expect(out.value).toBe('Notes\n=====\ntop');
+      expect(out.sectionTarget).toBe('Notes');
+      expect(out.candidates).toEqual(['A::Notes', 'Notes']);
+    });
+
+    it('prefers a leading H2 (top-level) over a nested H2 under a later H1', () => {
+      const md = '## Notes\ntop\n# A\n## Notes\nnested\n';
+      const out = extractSection(note(md), { type: 'heading', target: 'Notes' });
+      expect(out.value).toBe('## Notes\ntop');
+      expect(out.sectionTarget).toBe('Notes');
+      expect(out.candidates).toEqual(['Notes', 'A::Notes']);
+    });
+
+    it('returns the first top-level occurrence when top-level repeats alongside a nested heading', () => {
+      const md = '# A\n## Notes\nnested\n# Notes\ntop1\n# Notes\ntop2\n';
+      const out = extractSection(note(md), { type: 'heading', target: 'Notes' });
+      expect(out.value).toBe('# Notes\ntop1');
+      expect(out.sectionTarget).toBe('Notes');
+      expect(out.candidates).toEqual(['A::Notes', 'Notes', 'Notes']);
+    });
+
+    it('keeps untitled-parent ::Notes distinct from top-level # Notes', () => {
+      const md = '#\n## Notes\nuntitled-child\n# Notes\ntop\n';
+      const bare = extractSection(note(md), { type: 'heading', target: 'Notes' });
+      expect(bare.value).toBe('# Notes\ntop');
+      expect(bare.sectionTarget).toBe('Notes');
+      expect(bare.candidates).toEqual(['::Notes', 'Notes']);
+
+      const qualified = extractSection(note(md), { type: 'heading', target: '::Notes' });
+      expect(qualified.value).toBe('## Notes\nuntitled-child');
+      expect(qualified.sectionTarget).toBe('::Notes');
+      expect(qualified.candidates).toBeUndefined();
+    });
+
+    it('keeps target trimming, ATX closing # stripping, exact case, and fenced-code exclusion', () => {
+      const md = '# A\n## Notes ##\nnested\n```\n# Notes\n```\n# notes\nlower\n';
+      const out = extractSection(note(md), { type: 'heading', target: '  Notes  ' });
+      expect(out.value).toBe('## Notes ##\nnested\n```\n# Notes\n```');
+      expect(out.sectionTarget).toBe('A::Notes');
+      expect(out.candidates).toBeUndefined();
+
+      const withTop = '# A\n## Notes ##\nnested\n# Notes ##\ntop\n';
+      const topOut = extractSection(note(withTop), { type: 'heading', target: '  Notes  ' });
+      expect(topOut.value).toBe('# Notes ##\ntop');
+      expect(topOut.sectionTarget).toBe('Notes');
+      expect(topOut.candidates).toEqual(['A::Notes', 'Notes']);
+    });
+  });
 });
 
 /**
@@ -1822,22 +1891,22 @@ describe('duplicate link reference definitions', () => {
       ],
       ['with no existing ancestor', TOP_LEVEL, 'Fresh', undefined],
       [
-        'under a repeated heading, whose first occurrence 2.0 descends through',
+        'under a unique deepest ancestor behind a repeated parent when that ancestor runs to the end of the note',
         '[r]: /a\n\n# H\n\n[r]: /b\n\n# H\n\n## Sub\n',
+        'H::Sub::New',
+        undefined,
+      ],
+      [
+        'under a unique deepest ancestor behind a repeated parent when a later heading closes that ancestor past the repeat',
+        '[r]: /a\n\n# H\n\n[r]: /b\n\n# H\n\n## Sub\n\n# Z\n',
         'H::Sub::New',
         { label: 'r', line: 5 },
       ],
       [
-        'under a repeated heading, whose last occurrence 1.x reads',
-        '# H\n\nfirst\n\n# H\n\n[r]: /a\n[r]: /b\n\n# Z\n',
-        'H::New',
-        { label: 'r', line: 8 },
-      ],
-      [
-        'under a repeated heading closed above the repeat at its first occurrence and open to the end at its last',
-        '# H\n\nfirst\n\n# H\n\n[r]: /a\n[r]: /b\n',
-        'H::New',
-        undefined,
+        'under a unique deepest ancestor behind a repeated parent when a repeat sits inside that closed ancestor',
+        '# H\n\nfirst\n\n# H\n\n## Sub\n\n[r]: /a\n[r]: /b\n\n# Z\n',
+        'H::Sub::New',
+        { label: 'r', line: 10 },
       ],
     ])('judges a write that creates a heading %s', (_label, md, path, expected) => {
       expect(droppedDefinitionInReach(md, { path, create: true })).toEqual(expected);

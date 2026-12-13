@@ -18,6 +18,7 @@ const ENV_KEYS = [
   'OBSIDIAN_DENY_PATHS',
   'OBSIDIAN_READ_ONLY',
   'OBSIDIAN_DELETE_ELICITATION',
+  'OBSIDIAN_CLAMP_LIMITS',
   'OBSIDIAN_OMNISEARCH_URL',
 ] as const;
 
@@ -400,5 +401,37 @@ describe('OBSIDIAN_DELETE_ELICITATION', () => {
     vi.stubEnv('OBSIDIAN_API_KEY', 'k');
     vi.stubEnv('OBSIDIAN_DELETE_ELICITATION', 'ask');
     expect(() => getServerConfig()).toThrow(/OBSIDIAN_DELETE_ELICITATION/);
+  });
+});
+
+describe('OBSIDIAN_CLAMP_LIMITS', () => {
+  it('defaults to true when unset, empty, or an unsubstituted placeholder', () => {
+    vi.stubEnv('OBSIDIAN_API_KEY', 'k');
+    expect(getServerConfig().clampLimits).toBe(true);
+    for (const value of ['', '   ', `\${user_config.OBSIDIAN_CLAMP_LIMITS}`]) {
+      resetServerConfig();
+      vi.stubEnv('OBSIDIAN_CLAMP_LIMITS', value);
+      expect(getServerConfig().clampLimits, value).toBe(true);
+    }
+  });
+
+  it('parses falsy and truthy env booleans', () => {
+    vi.stubEnv('OBSIDIAN_API_KEY', 'k');
+    for (const value of ['false', '0', 'no', 'off']) {
+      resetServerConfig();
+      vi.stubEnv('OBSIDIAN_CLAMP_LIMITS', value);
+      expect(getServerConfig().clampLimits, value).toBe(false);
+    }
+    for (const value of ['true', '1', 'yes', 'on']) {
+      resetServerConfig();
+      vi.stubEnv('OBSIDIAN_CLAMP_LIMITS', value);
+      expect(getServerConfig().clampLimits, value).toBe(true);
+    }
+  });
+
+  it('rejects an unrecognized value at startup, naming the variable', () => {
+    vi.stubEnv('OBSIDIAN_API_KEY', 'k');
+    vi.stubEnv('OBSIDIAN_CLAMP_LIMITS', 'strict');
+    expect(() => getServerConfig()).toThrow(/OBSIDIAN_CLAMP_LIMITS/);
   });
 });
