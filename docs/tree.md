@@ -1,6 +1,6 @@
 # obsidian-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 18:05:05
+Generated on: 2026-12-13 18:37:48
 
 ```text
 obsidian-mcp-server/
@@ -26,6 +26,7 @@ obsidian-mcp-server/
 ├── changelog/
 │   ├── 3.0.x/
 │   ├── 3.1.x/
+│   ├── 3.10.x/
 │   ├── 3.2.x/
 │   ├── 3.3.x/
 │   ├── 3.4.x/

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.10.0](changelog/3.10.x/3.10.0.md) — 2026-12-13 · ⚠️ Breaking
+
+Caller-sized pagination and cursors for list and search tools, repeated-ancestor heading write fixes, aligned bare-heading reads, compact frontmatter edits, and opt-in usage reports.
+
 ## [3.9.0](changelog/3.9.x/3.9.0.md) — 2026-11-11 · ⚠️ Breaking · 🛡️ Security
 
 Request timeouts are enforced on Bun and Node, Omnisearch is withheld under a read scope, and heading writes below a repeated link definition are refused before any PATCH. Scoped text searches evaluate once per walk, and the server publishes its first skill, obsidian-guide.
