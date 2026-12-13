@@ -599,11 +599,15 @@ async function walkVaultPage(
   return { entries, totalFiles, totalDirs, remainingFrames, stopReason };
 }
 
-/** Validate a normalized vault-relative directory path stored in a cursor frame. */
-function isValidFrameDir(dir: string): boolean {
-  if (dir === '') return true;
-  if (dir.startsWith('/') || dir.endsWith('/') || dir.includes('\\')) return false;
-  const segments = dir.split('/');
+/** True when a vault-relative path contains a `.` or `..` traversal segment on either separator. */
+function hasTraversalSegment(path: string): boolean {
+  return path.split(/[/\\]/).some((s) => s === '.' || s === '..');
+}
+
+/** Validate a relative descendant path beneath `root` stored in a cursor frame (`dp > 1`). */
+function isValidRelativeFrameDir(rel: string): boolean {
+  if (rel.startsWith('/') || rel.endsWith('/') || rel.includes('\\')) return false;
+  const segments = rel.split('/');
   return segments.every((s) => s.length > 0 && s !== '.' && s !== '..');
 }
 
@@ -645,6 +649,9 @@ function decodeListNotesCursor(
   if (typeof decoded.root !== 'string' || decoded.root !== expected.root) {
     throw invalidCursorError(cursor, 'cursor path does not match the current `path`.');
   }
+  if (hasTraversalSegment(expected.root)) {
+    throw invalidCursorError(cursor, 'invalid directory path in cursor frame.');
+  }
   if (typeof decoded.depth !== 'number' || decoded.depth !== expected.depth) {
     throw invalidCursorError(cursor, 'cursor depth does not match the current `depth`.');
   }
@@ -678,7 +685,7 @@ function decodeListNotesCursor(
       throw invalidCursorError(cursor, 'malformed walk frame in cursor.');
     }
     const { d, dp, a, i } = rawFrame;
-    if (typeof d !== 'string' || !isValidFrameDir(d)) {
+    if (typeof d !== 'string') {
       throw invalidCursorError(cursor, 'invalid directory path in cursor frame.');
     }
     if (typeof dp !== 'number' || !Number.isSafeInteger(dp) || dp < 1 || dp > expected.depth) {
@@ -699,6 +706,9 @@ function decodeListNotesCursor(
             : undefined;
       if (!rel) {
         throw invalidCursorError(cursor, 'cursor frame escapes current `path`.');
+      }
+      if (!isValidRelativeFrameDir(rel)) {
+        throw invalidCursorError(cursor, 'invalid directory path in cursor frame.');
       }
       const segments = rel.split('/');
       if (segments.length !== dp - 1) {

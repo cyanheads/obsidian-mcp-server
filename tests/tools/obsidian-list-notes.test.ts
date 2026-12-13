@@ -1158,4 +1158,57 @@ describe('obsidian_list_notes / #180 paging, cursors, clamping, and call-budget 
 
     expect(text).toContain('Projects/ (continued)\n└── Tail.md\n\n└── Z.md');
   });
+
+  it('resumes its own nextCursor when path uses Windows backslashes or repeated slashes, while still rejecting traversal', async () => {
+    installVault({
+      'Projects/Sub': ['a.md', 'Child/', 'z.md'],
+      'Projects/Sub/Child': ['c1.md', 'c2.md'],
+    });
+
+    for (const path of ['Projects\\Sub', 'Projects//Sub']) {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const res = await runToolContract(obsidianListNotes, {
+          path,
+          depth: 2,
+          limit: 2,
+          ...(cursor ? { cursor } : {}),
+        });
+        expect(res.isError, `${path} page ${page}`).toBeFalsy();
+        const s = res.structuredContent as {
+          entries: Array<{ path: string }>;
+          nextCursor?: string;
+        };
+        seen.push(...s.entries.map((e) => e.path));
+        cursor = s.nextCursor;
+        if (!cursor) break;
+      }
+      expect(seen, path).toEqual([
+        `${path}/a.md`,
+        `${path}/Child`,
+        `${path}/Child/c1.md`,
+        `${path}/Child/c2.md`,
+        `${path}/z.md`,
+      ]);
+    }
+
+    const traversalCursor = encodeCursor({
+      offset: 1,
+      limit: 2,
+      tool: 'list_notes',
+      root: 'Projects/../Sub',
+      depth: 2,
+      frames: [{ d: 'Projects/../Sub', dp: 1, a: ['a.md'], i: 0 }],
+    });
+    const traversalErr = await contractErrorOf(obsidianListNotes, {
+      path: 'Projects/../Sub',
+      depth: 2,
+      cursor: traversalCursor,
+    });
+    expect(traversalErr).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_cursor' },
+    });
+  });
 });
