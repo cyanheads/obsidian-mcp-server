@@ -1,6 +1,6 @@
 # obsidian-mcp-server - Directory Structure
 
-Generated on: 2026-11-11 08:31:39
+Generated on: 2026-12-13 18:05:05
 
 ```text
 obsidian-mcp-server/
@@ -164,6 +164,7 @@ obsidian-mcp-server/
 │   │   └── tools/
 │   │       └── definitions/
 │   │           ├── _shared/
+│   │           │   ├── limit.ts
 │   │           │   ├── markdown.ts
 │   │           │   ├── regex-safety.ts
 │   │           │   ├── schemas.ts
@@ -218,7 +219,8 @@ obsidian-mcp-server/
 │   ├── integration/
 │   │   ├── delete-note-confirmation.test.ts
 │   │   ├── omnisearch-read-scope.test.ts
-│   │   └── published-skills.test.ts
+│   │   ├── published-skills.test.ts
+│   │   └── usage-reporting.test.ts
 │   ├── resources/
 │   │   ├── obsidian-status.test.ts
 │   │   ├── obsidian-tags.test.ts
@@ -240,6 +242,8 @@ obsidian-mcp-server/
 │   │   ├── section-extractor.test.ts
 │   │   └── simple-search-simulator.test.ts
 │   ├── tools/
+│   │   ├── _shared/
+│   │   │   └── limit.test.ts
 │   │   ├── obsidian-append-to-note.test.ts
 │   │   ├── obsidian-delete-note.test.ts
 │   │   ├── obsidian-execute-command.test.ts
@@ -283,6 +287,7 @@ obsidian-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

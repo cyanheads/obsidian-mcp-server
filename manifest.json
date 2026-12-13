@@ -35,6 +35,7 @@
         "OBSIDIAN_READ_ONLY": "${user_config.OBSIDIAN_READ_ONLY}",
         "OBSIDIAN_DELETE_ELICITATION": "${user_config.OBSIDIAN_DELETE_ELICITATION}",
         "OBSIDIAN_OMNISEARCH_URL": "${user_config.OBSIDIAN_OMNISEARCH_URL}",
+        "OBSIDIAN_CLAMP_LIMITS": "${user_config.OBSIDIAN_CLAMP_LIMITS}",
         "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
       }
     }
@@ -119,6 +120,13 @@
     "OBSIDIAN_OMNISEARCH_URL": {
       "title": "Omnisearch URL",
       "description": "Override URL for the Omnisearch plugin HTTP server (port 51361 by default). Set only if the plugin is not on the default port. Under read or deny paths it is never called and the omnisearch search mode is withheld.",
+      "type": "string",
+      "required": false,
+      "default": ""
+    },
+    "OBSIDIAN_CLAMP_LIMITS": {
+      "title": "Clamp Page Limits",
+      "description": "Clamp oversized limit values on list and search tools to each tool's maximum with a notice instead of failing validation. Set to false for strict schema validation. Default: true.",
       "type": "string",
       "required": false,
       "default": ""

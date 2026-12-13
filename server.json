@@ -88,6 +88,13 @@
           "isRequired": false
         },
         {
+          "name": "OBSIDIAN_CLAMP_LIMITS",
+          "description": "Clamp oversized limit values on obsidian_search_notes, obsidian_list_notes, and obsidian_list_tags to each tool's maximum with a notice instead of failing validation. Set to false to restore strict schema maximum validation.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -183,6 +190,13 @@
           "description": "Override URL for the Omnisearch plugin HTTP server. Unset derives from OBSIDIAN_BASE_URL host with port 51361. Required only if the Omnisearch plugin is not on the default port. Under OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS the URL is never called and the omnisearch search mode is withheld.",
           "format": "string",
           "isRequired": false
+        },
+        {
+          "name": "OBSIDIAN_CLAMP_LIMITS",
+          "description": "Clamp oversized limit values on obsidian_search_notes, obsidian_list_notes, and obsidian_list_tags to each tool's maximum with a notice instead of failing validation. Set to false to restore strict schema maximum validation.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_HTTP_HOST",
