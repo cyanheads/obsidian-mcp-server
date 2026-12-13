@@ -203,7 +203,7 @@ describe('obsidian_manage_tags / a mixed-type tags sequence keeps its non-string
     'tags:',
     '  - keep # a trailing comment',
     '  - 42',
-    '  - { meta: preserved }',
+    '  - {meta: preserved}',
     'other: yes',
     '---',
     'body',
@@ -239,7 +239,7 @@ describe('obsidian_manage_tags / a mixed-type tags sequence keeps its non-string
 
   it('appends without rewriting the entries it does not recognize', async () => {
     expect(await run('add', ['added'])).toBe(
-      MIXED.replace('  - { meta: preserved }', '  - { meta: preserved }\n  - added'),
+      MIXED.replace('  - {meta: preserved}', '  - {meta: preserved}\n  - added'),
     );
   });
 

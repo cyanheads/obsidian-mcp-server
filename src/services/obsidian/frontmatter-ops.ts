@@ -106,10 +106,19 @@ export function frontmatterParseError(yamlText: string): string | undefined {
   return serializeError(doc);
 }
 
+/**
+ * Options passed to `Document#toString()` so edited blocks do not wrap long
+ * lines or pad untouched flow collections (`[x, y]` / `{a: 1}`).
+ */
+const YAML_STRINGIFY_OPTIONS = {
+  lineWidth: 0,
+  flowCollectionPadding: false,
+} as const;
+
 /** The emitter's own complaint about `doc`, or `undefined` when it round-trips. */
 function serializeError(doc: Document): string | undefined {
   try {
-    doc.toString({ lineWidth: 0 });
+    doc.toString(YAML_STRINGIFY_OPTIONS);
     return;
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
@@ -160,7 +169,7 @@ function serializeFrontmatter(doc: Document, spliced: Splice): FrontmatterEdit {
   }
   let yamlText: string;
   try {
-    yamlText = doc.toString({ lineWidth: 0 }).trimEnd();
+    yamlText = doc.toString(YAML_STRINGIFY_OPTIONS).trimEnd();
   } catch (err) {
     return { ok: false, problem: err instanceof Error ? err.message : String(err) };
   }
@@ -206,8 +215,7 @@ export type TagLocation = 'frontmatter' | 'inline' | 'both';
 
 /** A completed reconciliation, or the reason the frontmatter half refused. */
 export type TagReconcileOutcome =
-  | ({ ok: true } & TagReconcileResult)
-  | { ok: false; problem: string };
+  ({ ok: true } & TagReconcileResult) | { ok: false; problem: string };
 
 /**
  * Add or remove tags across frontmatter (`tags:` array) and inline `#tag`

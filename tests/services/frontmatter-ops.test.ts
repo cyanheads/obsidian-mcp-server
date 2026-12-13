@@ -1472,7 +1472,7 @@ describe('reconcileTags / frontmatter — a tags sequence is edited in place', (
     '  - keep # trailing comment',
     "  - 'quoted'",
     '  - 42',
-    '  - { meta: preserved }',
+    '  - {meta: preserved}',
     'other: yes',
     '---',
     'body',
@@ -1489,7 +1489,7 @@ describe('reconcileTags / frontmatter — a tags sequence is edited in place', (
         '  - keep # trailing comment',
         "  - 'quoted'",
         '  - 42',
-        '  - { meta: preserved }',
+        '  - {meta: preserved}',
         '  - added',
         'other: yes',
         '---',
@@ -1508,7 +1508,7 @@ describe('reconcileTags / frontmatter — a tags sequence is edited in place', (
         'tags:',
         "  - 'quoted'",
         '  - 42',
-        '  - { meta: preserved }',
+        '  - {meta: preserved}',
         'other: yes',
         '---',
         'body',
@@ -2246,5 +2246,73 @@ describe('inline tag scan stays linear in note length', () => {
     ['a tag full of underscores', `#${'a_'.repeat(40_000)}`, [`${'a_'.repeat(40_000)}`]],
   ])('scans %s in linear time', (_label, input, expected) => {
     expect(listTagsFromContent(input, {}).inline).toEqual(expected);
+  });
+});
+
+describe('frontmatter edits preserve compact flow collections (#183)', () => {
+  it('reconcileTags does not pad untouched flow sequences, flow mappings, single-element, nested, or empty collections', () => {
+    const note = [
+      '---',
+      'aliases: [x, y]',
+      'single: [only]',
+      'meta: {a: 1, b: 2}',
+      'nested: [[1, 2], {a: [3, 4]}]',
+      'emptySeq: []',
+      'emptyMap: {}',
+      'block:',
+      '  - keep',
+      'tags: [a, b]',
+      '---',
+      'body',
+    ].join('\n');
+
+    const r = reconcile(note, ['a'], 'remove', 'frontmatter');
+
+    expect(r.applied).toEqual(['a']);
+    expect(r.content).toBe(
+      [
+        '---',
+        'aliases: [x, y]',
+        'single: [only]',
+        'meta: {a: 1, b: 2}',
+        'nested: [[1, 2], {a: [3, 4]}]',
+        'emptySeq: []',
+        'emptyMap: {}',
+        'block:',
+        '  - keep',
+        'tags: [b]',
+        '---',
+        'body',
+      ].join('\n'),
+    );
+  });
+
+  it('deleteFrontmatterKey leaves untouched compact flow collections unpadded', () => {
+    const note = [
+      '---',
+      'aliases: [x, y]',
+      'meta: {a: 1, b: 2}',
+      'nested: [[1, 2], {a: [3, 4]}]',
+      'emptySeq: []',
+      'emptyMap: {}',
+      'drop: true',
+      '---',
+      'body',
+    ].join('\n');
+
+    const r = deleteKey(note, 'drop');
+
+    expect(r).toBe(
+      [
+        '---',
+        'aliases: [x, y]',
+        'meta: {a: 1, b: 2}',
+        'nested: [[1, 2], {a: [3, 4]}]',
+        'emptySeq: []',
+        'emptyMap: {}',
+        '---',
+        'body',
+      ].join('\n'),
+    );
   });
 });
