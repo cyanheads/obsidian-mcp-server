@@ -14,13 +14,14 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = join(ROOT_DIR, 'dist');
+const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
 /** Where `bunx @cyanheads/mcp-ts-core init` writes the build tsconfig. */
 const SCAFFOLD_BUILD_PROJECT = 'tsconfig.build.json';
@@ -32,15 +33,64 @@ const SCAFFOLD_BUILD_PROJECT = 'tsconfig.build.json';
  */
 const BUILD_PROJECT_CANDIDATES = ['config/tsconfig.build.json', SCAFFOLD_BUILD_PROJECT];
 
+function safeRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return safeRealpath(resolve(entry)) === safeRealpath(fileURLToPath(import.meta.url));
+}
+
 /**
- * The tsconfig to build: an explicit `--project <path>` verbatim — a missing
- * one still reaches the compiler and fails there — otherwise the first
- * candidate location present. With neither present the scaffold's layout is
- * named, so the compiler error points at the file the project should have.
+ * The tsconfig to build: an explicit `--project <path>`, `--project=<path>`,
+ * `-p <path>`, or `-p=<path>` verbatim — a missing file still reaches the
+ * compiler and fails there, while a flag without a value fails immediately —
+ * otherwise the first candidate location present. With neither present the
+ * scaffold's layout is named, so the compiler error points at the file the
+ * project should have.
  */
 function resolveProject(argv: string[]): string {
-  const flagIndex = argv.indexOf('--project');
-  const explicit = flagIndex === -1 ? undefined : argv[flagIndex + 1];
+  const args = argv.slice(2);
+  let explicit: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === undefined) continue;
+
+    if (arg === '--project' || arg === '-p') {
+      const next = args[i + 1];
+      if (!next || next.trim() === '' || next.startsWith('-')) {
+        throw new Error(`Missing tsconfig path after ${arg}.`);
+      }
+      explicit = next;
+      i++;
+      continue;
+    }
+
+    if (arg.startsWith('--project=')) {
+      const value = arg.slice('--project='.length);
+      if (value.trim() === '' || value.startsWith('-')) {
+        throw new Error('Missing tsconfig path after --project=.');
+      }
+      explicit = value;
+      continue;
+    }
+
+    if (arg.startsWith('-p=')) {
+      const value = arg.slice('-p='.length);
+      if (value.trim() === '' || value.startsWith('-')) {
+        throw new Error('Missing tsconfig path after -p=.');
+      }
+      explicit = value;
+    }
+  }
+
   if (explicit !== undefined) return explicit;
   return (
     BUILD_PROJECT_CANDIDATES.find((candidate) => existsSync(join(ROOT_DIR, candidate))) ??
@@ -55,18 +105,38 @@ async function exec(
   const start = performance.now();
   const [bin, ...args] = cmd;
 
-  const { stdout, stderr, exitCode } = await new Promise<{
+  const { stdout, stderr, exitCode, errorMessage, alwaysShowError } = await new Promise<{
     stdout: string;
     stderr: string;
     exitCode: number;
-  }>((resolve) => {
-    execFile(bin ?? '', args, { cwd: ROOT_DIR }, (error, stdout, stderr) => {
-      resolve({
-        stdout: (stdout ?? '').trim(),
-        stderr: (stderr ?? '').trim(),
-        exitCode: error ? Number(error.code) || 1 : 0,
-      });
-    });
+    errorMessage: string;
+    alwaysShowError: boolean;
+  }>((resolvePromise) => {
+    execFile(
+      bin ?? '',
+      args,
+      { cwd: ROOT_DIR, maxBuffer: MAX_BUFFER_BYTES },
+      (error, stdout, stderr) => {
+        const exitCode = error
+          ? typeof error.code === 'number' && error.code !== 0
+            ? error.code
+            : 1
+          : 0;
+        const errorMessage = error
+          ? error.signal
+            ? `terminated by signal ${error.signal}`
+            : error.message
+          : '';
+        const alwaysShowError = Boolean(error && (error.signal || typeof error.code !== 'number'));
+        resolvePromise({
+          stdout: (stdout ?? '').trim(),
+          stderr: (stderr ?? '').trim(),
+          exitCode,
+          errorMessage,
+          alwaysShowError,
+        });
+      },
+    );
   });
 
   const ms = Math.round(performance.now() - start);
@@ -75,6 +145,7 @@ async function exec(
     console.error(`  \x1b[31m✗ ${label} failed (${ms}ms)\x1b[0m`);
     if (stdout) console.error(stdout);
     if (stderr) console.error(stderr);
+    if (errorMessage && (alwaysShowError || (!stdout && !stderr))) console.error(errorMessage);
   } else {
     console.log(`  \x1b[32m✓\x1b[0m ${label} \x1b[2m(${ms}ms)\x1b[0m`);
   }
@@ -115,6 +186,41 @@ function formatBytes(bytes: number): string {
   return `${(kb / 1024).toFixed(1)} MB`;
 }
 
+/**
+ * Resolve the effective `outDir` for `project` via `tsc --showConfig`, falling
+ * back to `DIST_DIR` when `--showConfig` fails, emits invalid JSON, or omits
+ * `compilerOptions.outDir`.
+ */
+async function resolveOutDir(project: string): Promise<string> {
+  const tscBin = join(ROOT_DIR, 'node_modules', '.bin', 'tsc');
+  const stdout = await new Promise<string | null>((resolvePromise) => {
+    execFile(
+      tscBin,
+      ['-p', project, '--showConfig'],
+      { cwd: ROOT_DIR, maxBuffer: MAX_BUFFER_BYTES },
+      (error, out) => {
+        resolvePromise(error ? null : (out ?? ''));
+      },
+    );
+  });
+  if (!stdout) return DIST_DIR;
+  try {
+    const parsed = JSON.parse(stdout) as { compilerOptions?: { outDir?: unknown } };
+    const rawOutDir = parsed.compilerOptions?.outDir;
+    if (typeof rawOutDir !== 'string' || rawOutDir.trim() === '') return DIST_DIR;
+    const projectPath = resolve(ROOT_DIR, project);
+    let configDir = dirname(projectPath);
+    try {
+      if (statSync(projectPath).isDirectory()) configDir = projectPath;
+    } catch {
+      // Non-existent path or unreadable entry — dirname(projectPath) is the fallback.
+    }
+    return resolve(configDir, rawOutDir);
+  } catch {
+    return DIST_DIR;
+  }
+}
+
 async function main() {
   // Read package info
   const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf-8'));
@@ -138,14 +244,24 @@ async function main() {
 
   const totalMs = Math.round(performance.now() - totalStart);
 
-  // Output stats
-  const stats = await dirStats(DIST_DIR);
+  // Output stats — an empty or missing outDir indicates emit did not happen.
+  const outDir = await resolveOutDir(project);
+  const stats = await dirStats(outDir);
+  if (!existsSync(outDir) || stats.files === 0) {
+    console.error(
+      `\x1b[31mBuild failed:\x1b[0m no output files emitted in ${outDir} (check tsconfig outDir, noEmit, or include).`,
+    );
+    process.exit(1);
+  }
+
   console.log(
     `\n\x1b[32m\x1b[1mBuild complete\x1b[0m \x1b[2m— ${stats.files} files, ${formatBytes(stats.bytes)}, ${totalMs}ms\x1b[0m`,
   );
 }
 
-main().catch((err) => {
-  console.error('\x1b[31mBuild script failed:\x1b[0m', err);
-  process.exit(1);
-});
+if (isDirectRun()) {
+  main().catch((err) => {
+    console.error('\x1b[31mBuild script failed:\x1b[0m', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

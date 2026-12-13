@@ -4,7 +4,7 @@ description: >
   Scaffold a new MCP prompt template. Use when the user asks to add a prompt, create a reusable message template, or define a prompt for LLM interactions.
 metadata:
   author: cyanheads
-  version: "1.5"
+  version: "1.6"
   audience: external
   type: reference
 ---
@@ -133,7 +133,7 @@ For an optional argument, wrap the inner schema and apply `.optional()` outside:
 - [ ] `description` field set (lint warns if absent, but `devcheck` won't hard-fail — verify it's present)
 - [ ] `title` field set if a human-readable display name is needed in `prompts/list`
 - [ ] All Zod `args` fields have `.describe()` annotations — or `args` omitted entirely for no-parameter prompts
-- [ ] `args` fields use only JSON-Schema-serializable Zod types (no `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.custom()`, etc.)
+- [ ] `args` fields use only JSON-Schema-serializable Zod types (no `z.date()`, `z.bigint()`, `z.symbol()`, `z.custom()`, etc.; a field's `.transform()` is fine, since `args` list as its input type)
 - [ ] If using `completable()`, the underlying schema still has `.describe()` on each wrapped field
 - [ ] JSDoc `@fileoverview` and `@module` header present
 - [ ] `generate` function present and returns at least one `{ role, content: { type: 'text', text } }` message

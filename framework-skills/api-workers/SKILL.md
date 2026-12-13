@@ -4,7 +4,7 @@ description: >
   Cloudflare Workers deployment using `createWorkerHandler` from `@cyanheads/mcp-ts-core/worker`. Covers the full handler signature, binding types, CloudflareBindings extensibility, runtime compatibility guards, and wrangler.toml requirements.
 metadata:
   author: cyanheads
-  version: "1.13"
+  version: "1.17"
   audience: external
   type: reference
 ---
@@ -19,9 +19,9 @@ metadata:
 
 ```ts
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
-import { echoTool } from './mcp-server/tools/definitions/echo.tool.js';
-import { echoResource } from './mcp-server/resources/definitions/echo.resource.js';
 import { echoPrompt } from './mcp-server/prompts/definitions/echo.prompt.js';
+import { echoResource } from './mcp-server/resources/definitions/echo.resource.js';
+import { echoTool } from './mcp-server/tools/definitions/echo.tool.js';
 import { initMyService } from './services/my-domain/my-service.js';
 
 export default createWorkerHandler({
@@ -88,7 +88,7 @@ Every variable the core config parser reads is either fed by a core binding or e
 
 | Group | Bindings |
 |:------|:---------|
-| Renamed | `ENVIRONMENT` → `NODE_ENV`; `LOG_LEVEL` → `MCP_LOG_LEVEL` (an unrecognized level becomes `info`) |
+| Renamed | `ENVIRONMENT` → `NODE_ENV`; `LOG_LEVEL` → `MCP_LOG_LEVEL` (unset or unrecognized, the level is `info`, the `MCP_LOG_LEVEL` default) |
 | Identity | `MCP_SERVER_NAME`, `MCP_SERVER_VERSION`, `MCP_SERVER_DESCRIPTION`, `MCP_SERVER_HOMEPAGE`, `PACKAGE_NAME`, `PACKAGE_VERSION`, `PACKAGE_DESCRIPTION`, `PACKAGE_KEYWORDS` |
 | Logging | `LOG_TOOL_FAILURE_PAYLOADS`, `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES`, `MCP_LOG_RATE_LIMIT_THRESHOLD`, `MCP_LOG_RATE_LIMIT_WINDOW_MS`, `LOG_LLM_INTERACTIONS` |
 | HTTP surface | `MCP_HTTP_ENDPOINT_PATH`, `MCP_HTTP_MAX_BODY_BYTES`, `MCP_PUBLIC_URL`, `MCP_ALLOWED_ORIGINS`, `MCP_STATEFUL_SESSION_STALE_TIMEOUT_MS`, `MCP_HTTP_RESUMABILITY`, `MCP_HTTP_RESUMABILITY_MAX_EVENTS`, `MCP_HTTP_RESUMABILITY_TTL_MS` |
@@ -166,7 +166,7 @@ In Workers, only these storage providers are allowed:
 | `in-memory` | Default — data lost on cold start, no persistence |
 | `cloudflare-kv` | KV namespace binding — eventually consistent. Each value is stored under `<tenantId>:<key>`, capped at 512 bytes: a key past it throws `ValidationError` before the binding is called |
 | `cloudflare-r2` | R2 bucket binding — object storage. Each value is stored under `<tenantId>:<key>`, capped at 1,024 bytes: a key past it throws `ValidationError` before the binding is called |
-| `cloudflare-d1` | D1 database binding — SQLite-compatible |
+| `cloudflare-d1` | D1 database binding — SQLite-compatible. Needs its `kv_store` table before the first call (see [D1 schema setup](#d1-schema-setup)) |
 
 `filesystem`, `supabase`, and unknown provider types are not on the whitelist:
 
@@ -222,8 +222,8 @@ export {};
 
 ```ts
 // src/worker.ts
-import guideMd from '../skills/my-server-guide/SKILL.md';
 import idsMd from '../skills/my-server-guide/references/ids.md';
+import guideMd from '../skills/my-server-guide/SKILL.md';
 
 export default createWorkerHandler({
   tools: allToolDefinitions,
@@ -268,7 +268,7 @@ export default createWorkerHandler({
 });
 ```
 
-Plain strings work the same as on `createApp`. Type extends `Omit<CreateAppOptions, 'instructions' | 'skills' | 'teardown'>`: `instructions` and `skills` are the two options whose shape differs between Node and Worker entry points, and `teardown` does not exist on Workers (an isolate is evicted without notice).
+Plain strings work the same as on `createApp`. Type extends `Omit<CreateAppOptions, 'instructions' | 'skills' | 'teardown' | 'usageReporting'>`: `instructions` and `skills` are the two options whose shape differs between Node and Worker entry points, `teardown` does not exist on Workers (an isolate is evicted without notice), and usage reports are Node/Bun only, so a Worker's tool calls are never counted for one.
 
 **Lazy env parsing is mandatory.** The framework writes bindings into `process.env` at request time via `injectEnvVars()`, after all static module imports complete. Under `nodejs_compat` with a `compatibility_date` of 2025-04-01 or later, a same-named binding is already in `process.env` at module load, but a renamed one (`extraEnvBindings` targets, `ENVIRONMENT` → `NODE_ENV`, `LOG_LEVEL` → `MCP_LOG_LEVEL`) is not, and with `nodejs_compat_do_not_populate_process_env` none are. Never parse `process.env` at module top-level in Workers:
 
@@ -306,7 +306,7 @@ The interface is the SDK's `ServerEventBus` — `publish(event)` and `subscribe(
 
 ## Testing Workers with miniflare
 
-`bun run test:worker` runs the worker suite under `tests/config/vitest.worker.ts` (using `@cloudflare/vitest-pool-workers` + miniflare). Each test **file** gets its own fresh V8 isolate — module scope (including `createWorkerHandler`'s `appPromise` singleton) is reset between files.
+`bun run test:worker` runs the worker suite under `tests/config/vitest.worker.ts` (using `@cloudflare/vitest-plugin` + miniflare). Each test **file** gets its own fresh V8 isolate — module scope (including `createWorkerHandler`'s `appPromise` singleton) is reset between files.
 
 ### tests/config/vitest.worker.ts miniflare bindings
 
@@ -352,7 +352,7 @@ afterEach(async () => {
 
 ### D1 schema setup
 
-The `cloudflare-d1` provider requires the `kv_store` table before any operations. Apply it in `beforeAll` via `applyD1Migrations`:
+The `cloudflare-d1` provider requires the `kv_store` table before any operations: a deployment creates it with a D1 migration. Until it exists, every storage call rejects `ConfigurationError` (`-32008`) naming the table in its message and in `data.tableName`, where D1's own `no such table` error would classify as `NotFound` and read as a missing key. A `no such table` error for any other table keeps its auto-classified code. In tests, apply it in `beforeAll` via `applyD1Migrations`:
 
 ```ts
 const KV_STORE_MIGRATION = `

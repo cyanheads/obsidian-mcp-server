@@ -12,7 +12,7 @@ Encoders for text a tool did not author. `content[]` carries the same data as `s
 
 | Export | Signature | Notes |
 |:-------|:----------|:------|
-| `escapeMarkdownInline` | `(text) -> string` | Escapes only what can parse as syntax: a backslash before ASCII punctuation, whitespace, or the line end; `` ` `` `*` `[` `]` `\|` `~` everywhere and `_` unless a letter or digit sits on both sides; `<` before a letter, `/`, `!`, `?`, or an email autolink; `&` before an entity-shaped run; at the start of every line `#`, `>`, a list marker, a thematic break, a setext underline, or a table delimiter row; at the end of every line the last `#` of a run a space or tab precedes (`abc #` → `abc \#`, which an ATX heading would drop as its closing sequence). Edge whitespace on each line, every Unicode whitespace character but U+000B included, becomes a numeric reference (`&#32;`, `&#9;`, `&#160;`) — a paragraph strips spaces and tabs, a GFM table cell strips the rest; a vertical tab stays literal, since markdown-it decodes `&#11;` as U+FFFD; a line break becomes a hard break (`\` + newline), a final one `&#10;`; CR/CRLF read back as LF. `<=50`, `AT&T`, `C#`, `C# 12`, `a # b`, `snake_case`, `C:\Users\x` come back unchanged. NUL is outside the guarantee (CommonMark replaces it with U+FFFD) |
+| `escapeMarkdownInline` | `(text) -> string` | Escapes only what can parse as syntax: a backslash before ASCII punctuation, whitespace, or the line end; `` ` `` `*` `[` `]` `\|` `~` everywhere and `_` unless a letter or digit sits on both sides; `<` before a letter, `/`, `!`, `?`, or an email autolink; `&` before an entity-shaped run; at the start of every line an ATX heading opener (one to six `#` before a space, a tab, or the line end), a line of `#` alone (which a heading reads as its closing sequence), `>`, a list marker, a thematic break, a setext underline, or a table delimiter row; at the end of every line the last `#` of a run a space or tab precedes (`abc #` → `abc \#`, which an ATX heading would drop as its closing sequence). Edge whitespace on each line, every Unicode whitespace character but U+000B included, becomes a numeric reference (`&#32;`, `&#9;`, `&#160;`) — a paragraph strips spaces and tabs, a GFM table cell strips the rest; a vertical tab stays literal, since markdown-it decodes `&#11;` as U+FFFD; a line break becomes a hard break (`\` + newline), a final one `&#10;`; CR/CRLF read back as LF. `<=50`, `AT&T`, `C#`, `C# 12`, `a # b`, `snake_case`, `C:\Users\x` come back unchanged. NUL is outside the guarantee (CommonMark replaces it with U+FFFD) |
 | `markdownLink` | `(label, url) -> string` | `[label](<url>)`: label escaped, destination in `<…>` with `\ < >` backslash-escaped (never percent-encoded, so it still equals the `structuredContent` URL). A non-`http(s)`, relative, unparseable, or multi-line URL renders as literal text `label (url)` |
 | `markdownImage` | `(alt, url, title?) -> string` | `![alt](<url> "title")` under the same rules; the literal fallback is `alt (url "title")`. Use for image fields (logos, thumbnails) so the image renders instead of its URL escaped into prose |
 
@@ -89,7 +89,7 @@ Inline methods (`bold`, `italic`, `inlineCode`, `link`, `strikethrough`) do not 
 
 ## `diffFormatter`
 
-**Tier 3 peer:** `diff` (`bun add diff`). All methods are **async**.
+**Tier 3 peer:** `diff` (`bun add diff`). All methods are **async**. Every method throws `ConfigurationError` if `diff` is missing, and `InternalError` if the library itself fails.
 
 ### Types
 

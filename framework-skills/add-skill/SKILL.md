@@ -4,7 +4,7 @@ description: >
   Author a skill the server publishes to the agents that use it — a root `skills/<name>/SKILL.md` per the Agent Skills specification, validated by `lint:packaging`, discovered by plugin hosts, shipped in the MCPB bundle, and optionally served over MCP. Use when the user asks to add, write, or publish a skill, agent guide, or usage guide for the server's tools, or when the design calls for one.
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
   audience: external
   type: reference
 ---
@@ -90,7 +90,7 @@ Runs when root `skills/` exists (inside `devcheck`) and skips cleanly when it do
 - a symlink anywhere in a skill; a skill over 512 files or 16 MiB
 - a `SKILL.md` directly under `skills/`; a `skills/<name>/` with no `SKILL.md`; a `SKILL.md` deeper than `skills/<name>/` (plugin hosts discover immediate children only)
 - a `SKILL.md` over 150 lines; `metadata.audience: external`
-- an `.mcpbignore` pattern that strips a file of the tree from the bundle — a pre-0.13 `.mcpbignore` may still carry `/skills/`
+- an `.mcpbignore` pattern that strips a file of the tree from the bundle — a pre-0.13 `.mcpbignore` may still carry `/skills/`. Files named `.DS_Store` or `Thumbs.db` are exempt: `mcpb pack` drops them itself, so a line matching them changes nothing
 
 ## Delivery
 

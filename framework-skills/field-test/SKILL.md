@@ -4,7 +4,7 @@ description: >
   Exercise tools, resources, and prompts against a live HTTP server via MCP JSON-RPC over curl. Starts the server, surfaces the catalog, runs real and adversarial inputs, measures every call (bytes, token estimate, wall-clock) and weighs the catalog, renders app tools' views in a headless MCP Apps host, and produces a tight report with concrete findings and numbered follow-up options. Use after adding or modifying definitions, or when the user asks to test, try out, or verify their MCP surface.
 metadata:
   author: cyanheads
-  version: "2.26"
+  version: "2.30"
   audience: external
   type: debug
 ---
@@ -41,7 +41,7 @@ cat > /tmp/<project-name>-field-test-9DJ73-K103L.sh <<'HELPER_EOF'
 # threads pid/url/port/sid/log through each call rather than relying on a state
 # file or env vars (the Bash tool wipes shell state between calls, and a
 # pointer file would race the same way two agents race on shared state).
-# See https://github.com/cyanheads/mcp-ts-core/issues/90, #144.
+# See https://github.com/cyanheads/mcp-ts-core/issues/90, https://github.com/cyanheads/mcp-ts-core/issues/144.
 #
 # Surfaces failures aggressively — field test is for finding things that fail,
 # so the helper auto-tails logs and prints HTTP status/body on errors instead
@@ -402,12 +402,14 @@ Treat any hit as a `ux` finding in the report. The authoring rule lives under *T
 |:------------------------------------------------|:-------------|
 | `include` / `fields` / `expand` / `view` / `projection` parameter | Field selection: non-default value renders requested fields |
 | Array return with `query` / `filter` inputs | Empty result: does response explain *why* (echo criteria, suggest broadening)? |
+| A list or search returns an identifier for a detail tool | Pass the returned identifier unchanged to the detail tool. Include a qualified or versioned identifier when the source has one. Verify that the detail identifies the same record, or that the documented disambiguation lets you select it. |
 | Identifier, code, or enum-ish input (an ID format, a classification code, a unit, a place name, a list the docs say may be comma-joined) | Value-variant tolerance: re-send the happy-path call with each obvious variant of that value — lowercase, the bare leaf of a hierarchical code, a common domain alias, a delimiter-joined list where an array is accepted, the spelled-out form of an abbreviated name. Pass is either outcome: the call succeeds, or it fails with an error naming the expected shape. A miss or a bare validation failure on a variant that maps one-to-one onto a valid value is a `ux` finding. Probe **values** — variants of the argument *key* name, and as a value a JSON-stringified array or object, an integer sent for a string, a number or boolean sent as a string, a lone string (no comma or line break) sent for a list, or `null` sent for an optional field, are handled by the framework, not the server. |
 | Batch / bulk input (arrays of IDs, multi-item ops) | Partial success: mix valid + invalid items |
 | Bounded numeric or batch input (`max*`, `limit`, an ID array with `.max()`) | Over-the-max: send one past the bound. An output-only ceiling should act as no limit. A count input (`limit`, `per_page`) should clamp to its cap with a notice. Two things there are `ux` findings: an advertised `maximum` above the cap the tool actually serves (the schema says 1,000, the page holds 100), and a default at or near the cap. A workload cap on a read, or on an operation whose contract allows partial completion, should return what fits and name the rest; a bare rejection there is a `ux` finding. A write, destructive, or otherwise atomic batch should reject before doing anything, naming the cap; one that processes the items that fit is a `bug`. At-the-max: also call a read at the bound itself. Its reply is as large as the caller asked for, and that is not a finding: MCP clients handle oversized results (Claude Code, for one, saves a large result to a file the model reads). Check three things instead. The page holds exactly the requested count when that many exist. Its continuation reaches the next item. The ceiling sits at the upstream's own page maximum. A page cut by byte size below the requested count is a `ux` finding: the cut is a second, hidden page boundary, so page size no longer follows the request. |
 | `annotations.readOnlyHint: true` | Confirm no mutation happened |
 | `annotations.idempotentHint: true` | Call twice with same input — safe? |
 | Hits external API / live upstream | One call that exercises upstream; note rate-limit / timeout / transient-failure behavior |
+| The upstream marks records as revised, superseded, retracted, withdrawn, or provisional, or records scheduled changes | Currency: find a real record carrying that mark in the raw upstream response, fetch it through the tool, and confirm both surfaces say so. A record served as current while the upstream marks it otherwise is a `ux` finding, a `bug` when the upstream retracted or withdrew it. |
 | Chained with other tools (search → detail → act) | Run one representative chain end-to-end; does each step return the IDs/cursors the next needs? |
 | `cursor` / `offset` / `limit` params | Pagination: second page, end-of-list |
 | Output can be truncated, capped, or spilled (`maxLength`-style caps, outline-on-overflow, canvas/dataframe spill, "showing N of M") | Truncation retrievability: force a response that truncates, then confirm the response both *discloses* the truncation and hands back the means to reach the rest — a cursor, an offset, a document/section selector, a canvas handle. Truncated data with no retrieval path is a `bug`, not a `nit`. |
@@ -429,7 +431,7 @@ Treat any hit as a `ux` finding in the report. The authoring rule lives under *T
 
 ### 5. Execute
 
-Use `TaskCreate` — one task per definition. Mark complete as you go. Don't batch.
+Before the first call, think the pass through and write the plan out: one item per definition with the categories Step 4 assigned it, each marked off as it finishes, never in batches. The written list is what keeps a long pass from silently skipping a definition. If your harness offers a task tool (such as `TaskCreate`), keep the list there; otherwise keep it in your response.
 
 For each call, capture: input sent, the `⏱` line (bytes, split, ms), response (trim huge payloads to files), whether `isError: true` appeared, anything surprising (slow response, parity drift, unhelpful text, crash).
 

@@ -45,6 +45,7 @@ yarn-error.log*
 # TYPESCRIPT & JAVASCRIPT
 # =============================================================================
 *.tsbuildinfo
+.tsbuildinfo.*
 .tscache/
 *.js.map
 *.mjs.map

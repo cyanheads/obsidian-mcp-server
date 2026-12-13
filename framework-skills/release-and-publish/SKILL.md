@@ -4,7 +4,7 @@ description: >
   Ship a release end-to-end across every registry the project targets (npm, MCP Registry, GitHub Releases for `.mcpb` bundles, GHCR). Runs the final verification gate, fast-forwards `main` when the release rode a release PR, creates the annotated tag on the commit `main` now points at, pushes commits and tags, then publishes to each applicable destination. Assumes git wrapup (version bumps, changelog, commit stack — and in release PR mode, the pushed branch and open PR) is already complete — this skill is the post-wrapup merge + tag + publish workflow. Retries transient network failures on publish steps; halts with a partial-state report when retries are exhausted or the failure is terminal.
 metadata:
   author: cyanheads
-  version: "2.26"
+  version: "2.29"
   audience: external
   type: workflow
 ---
@@ -122,7 +122,7 @@ If `v<version>` already exists and points at HEAD, a prior run created it — pr
 
 Write the message to a file through a quoted-delimiter heredoc and pass it with `-F`, never inline with `-m`: the body carries backticks, which a double-quoted string runs as command substitution and silently deletes, and apostrophes, which end a single-quoted string. The tag message renders as the GitHub Release body via `--notes-from-tag`. It must be structured markdown, not a flat string.
 
-**Release PR mode: the tag body is the PR body's `## Changes` bullets plus its final changelog link, verbatim** — `gh pr view <N> --json body -q .body` (`<N>` from step 1 — on `main` there is no branch for `gh` to infer it from), take the bullets under `## Changes` and the last line; drop the PR's opening theme line, `## Gates`, and the headers. That digest was authored at wrapup and reviewed on the PR; re-authoring it here would publish unreviewed words. The subject is the one part not lifted — write it fresh, per the rules below. The one addition to the digest: append ` · release PR #<N>` to that final line, so the GitHub Release points at its audit trail (GitHub autolinks the bare `#<N>`). Without a PR, author the bullets from the changelog entry at `changelog/<major.minor>.x/<version>.md` — every claim in the tag must appear in that file.
+**Release PR mode: the tag body is the PR body's `## Changes` bullets plus its final changelog link, verbatim** — `gh pr view <N> --json body -q .body` (`<N>` from step 1 — on `main` there is no branch for `gh` to infer it from), take the bullets under `## Changes` and the last non-empty line (the body can end in a blank line, so `tail -n1` returns nothing); drop the PR's opening theme line, `## Gates`, and the headers. That digest was authored at wrapup and reviewed on the PR; re-authoring it here would publish unreviewed words. The subject is the one part not lifted — write it fresh, per the rules below. The one addition to the digest: append ` · release PR #<N>` to that final line, so the GitHub Release points at its audit trail (GitHub autolinks the bare `#<N>`). Without a PR, author the bullets from the changelog entry at `changelog/<major.minor>.x/<version>.md` — every claim in the tag must appear in that file.
 
 `--cleanup=whitespace` is load-bearing. The default cleanup (`strip`) deletes `#`-leading lines as comments, so markdown headers silently vanish from the tag body. `--cleanup=verbatim` is worse: it skips end-of-message normalization, so with tag signing enabled the signature is appended flush against the message's last character — git then can't parse its own signature (the tag reads as unsigned) and the whole `-----BEGIN SSH SIGNATURE-----` block publishes verbatim into the GitHub Release body.
 
@@ -244,14 +244,13 @@ The script (`scripts/release-github.ts`) handles everything in one command:
 - Derives the tag subject via `git for-each-ref refs/tags/v<version>`
 - Validates the tag annotation (the step 4 `--check` rules)
 - Runs `gh release create v<version> --verify-tag --notes-from-tag --title "v<version>: <subject>"`
-- Attaches `dist/*.mcpb` when `manifest.json` exists (skip the `bun run bundle` step first if not already built — see below)
+- Attaches the verified `dist/*.mcpb` when `manifest.json` exists
 - On "release already exists" (re-invocation after a prior partial run): uploads/clobbers the `.mcpb` asset (if applicable) and patches the title via `gh release edit`
 
-**If `manifest.json` exists**, build the bundle first so the asset is ready:
+**If `manifest.json` exists**, run `bun run bundle` and inspect the actual archive with `unzip -Z1 dist/<name>.mcpb` before uploading. Check the bundled dependencies against the production graph, including optional peers. A successful cleanup can leave development tools and their platform binaries in `node_modules/`. If that happens, pack from a fresh production-only staging directory and repeat the archive check. Extract the finished bundle into an empty directory, start its manifest entry point with the supported runtime, and call a tool that loads its runtime dependencies. A server whose startup begins a mirror sync would download and build its mirror here: start the extracted bundle in a container with no network (`docker run --rm -i --network none -v <dir>:/b <runtime image> …`) and call a tool that answers before the mirror exists.
 
 ```bash
-bun run bundle              # produces dist/<name>.mcpb (stable filename, no version)
-bun run release:github      # attach + release in one step
+bun run release:github      # attach the verified dist/<name>.mcpb
 ```
 
 The stable filename matters: it lets the README "Install in Claude Desktop" badge point at `releases/latest/download/<name>.mcpb` and always resolve to the most recent release. The `bundle` script in the templates outputs `dist/{{PACKAGE_NAME}}.mcpb` for this reason.

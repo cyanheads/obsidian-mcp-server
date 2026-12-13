@@ -51,8 +51,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -138,12 +138,15 @@ export function checkTagMessage(tag: TagMessage, version: string): string[] {
   }
 
   const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const minorDir = version.match(/^(\d+\.\d+)\./)?.[1];
+  const minorDirPattern = minorDir ? minorDir.replaceAll('.', '\\.') : '\\d+\\.\\d+';
+  const minorDirHint = minorDir ?? '<major.minor>';
   const changelogLink = new RegExp(
-    `^\\[CHANGELOG v${escaped}\\]\\(\\S+/changelog/\\d+\\.\\d+\\.x/${escaped}\\.md\\)`,
+    `^\\[CHANGELOG v${escaped}\\]\\(\\S+/changelog/${minorDirPattern}\\.x/${escaped}\\.md\\)`,
   );
   if (!changelogLink.test(lines.at(-1) ?? '')) {
     errors.push(
-      `final line is not the changelog link — end the body with "[CHANGELOG v${version}](https://github.com/<OWNER>/<REPO>/blob/main/changelog/<major.minor>.x/${version}.md)"`,
+      `final line is not the changelog link — end the body with "[CHANGELOG v${version}](https://github.com/<OWNER>/<REPO>/blob/main/changelog/${minorDirHint}.x/${version}.md)"`,
     );
   }
 
@@ -231,6 +234,18 @@ function readCliOptions(args: string[]): CliOptions {
   return { checkOnly: values.check === true, dryRun: values['dry-run'] === true };
 }
 
+function findMcpbAssets(): string[] {
+  if (!existsSync('dist')) return [];
+  try {
+    return readdirSync('dist')
+      .filter((f) => f.endsWith('.mcpb'))
+      .sort()
+      .map((f) => join('dist', f));
+  } catch {
+    return [];
+  }
+}
+
 function main({ checkOnly, dryRun }: CliOptions): void {
   // 1. Read version from package.json
   const pkgPath = resolve('package.json');
@@ -280,6 +295,15 @@ function main({ checkOnly, dryRun }: CliOptions): void {
 
   const title = `${tag}: ${subject}`;
   const hasMcpb = existsSync('manifest.json');
+  const isPrerelease = /^\d+\.\d+\.\d+-/.test(version);
+
+  const resolvedMcpbAssets = hasMcpb ? findMcpbAssets() : [];
+  if (hasMcpb && !dryRun && resolvedMcpbAssets.length === 0) {
+    console.error('No dist/*.mcpb bundle found — run the bundle script first.');
+    process.exit(1);
+  }
+  const mcpbAssets =
+    hasMcpb && resolvedMcpbAssets.length === 0 ? ['dist/*.mcpb'] : resolvedMcpbAssets;
 
   // 4. Build the gh release create command
   const createArgs = [
@@ -291,31 +315,50 @@ function main({ checkOnly, dryRun }: CliOptions): void {
     '--title',
     title,
   ];
-  if (hasMcpb) {
-    createArgs.push('dist/*.mcpb');
+  if (isPrerelease) {
+    createArgs.push('--prerelease');
   }
+  if (hasMcpb) {
+    createArgs.push(...mcpbAssets);
+  }
+
+  const editArgs = [
+    'release',
+    'edit',
+    tag,
+    '--draft=false',
+    ...(isPrerelease ? ['--prerelease'] : []),
+    '--title',
+    title,
+  ];
 
   if (dryRun) {
     console.log(`[dry-run] gh ${createArgs.join(' ')}`);
     if (hasMcpb) {
       console.log(
-        `[dry-run] fallback (if release exists): gh release upload ${tag} dist/*.mcpb --clobber`,
-      );
-      console.log(
-        `[dry-run] fallback (if release exists): gh release edit ${tag} --title "${title}"`,
-      );
-    } else {
-      console.log(
-        `[dry-run] fallback (if release exists): gh release edit ${tag} --title "${title}"`,
+        `[dry-run] fallback (if release exists): gh release upload ${tag} ${mcpbAssets.join(' ')} --clobber`,
       );
     }
+    const editPreview = [
+      'release',
+      'edit',
+      tag,
+      '--draft=false',
+      ...(isPrerelease ? ['--prerelease'] : []),
+      '--title',
+      `"${title}"`,
+    ];
+    console.log(`[dry-run] fallback (if release exists): gh ${editPreview.join(' ')}`);
     return;
   }
 
   console.log(`Creating GitHub Release ${tag}…`);
   console.log(`  title: ${title}`);
+  if (isPrerelease) {
+    console.log('  prerelease: true');
+  }
   if (hasMcpb) {
-    console.log('  asset: dist/*.mcpb');
+    console.log(`  asset: ${mcpbAssets.join(', ')}`);
   }
 
   // 5. Try to create the release
@@ -329,27 +372,38 @@ function main({ checkOnly, dryRun }: CliOptions): void {
   }
 
   const errText = createResult.slice('__ERROR__:'.length);
-  const alreadyExists = /release already exists/i.test(errText);
+  const alreadyExists = /release\b.*already exists|already_exists/i.test(errText);
 
   if (!alreadyExists) {
     console.error(`gh release create failed:\n${errText}`);
     process.exit(1);
   }
 
-  // 6. Release already exists — repair: upload asset (if applicable) and set title.
+  // 6. Release already exists — repair: upload asset (if applicable), publish draft, and set title.
   console.log(`Release ${tag} already exists. Repairing…`);
 
   if (hasMcpb) {
-    console.log('  uploading dist/*.mcpb (--clobber)…');
-    gh(['release', 'upload', tag, 'dist/*.mcpb', '--clobber']);
+    console.log(`  uploading ${mcpbAssets.join(', ')} (--clobber)…`);
+    gh(['release', 'upload', tag, ...mcpbAssets, '--clobber']);
   }
 
-  console.log(`  setting title: ${title}`);
-  gh(['release', 'edit', tag, '--title', title]);
+  console.log(`  setting title and publishing: ${title}`);
+  gh(editArgs);
 
   console.log(`Release ${tag} repaired.`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+if (
+  process.argv[1] &&
+  safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url))
+) {
   main(readCliOptions(process.argv.slice(2)));
 }

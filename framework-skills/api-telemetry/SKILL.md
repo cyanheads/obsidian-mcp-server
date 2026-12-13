@@ -1,10 +1,10 @@
 ---
 name: api-telemetry
 description: >
-  Catalog of OpenTelemetry instrumentation built into framework `@cyanheads/mcp-ts-core` — spans, metrics, completion logs, env config, runtime caveats, custom instrumentation patterns, and cardinality rules. Use when enabling OTel export, adding custom spans or metrics in services, debugging missing telemetry, looking up attribute names, or deciding what's safe to put on a metric attribute vs. a span.
+  Catalog of OpenTelemetry instrumentation built into framework `@cyanheads/mcp-ts-core` — spans, metrics, completion logs, env config, runtime caveats, custom instrumentation patterns, and cardinality rules — plus the opt-in usage reports. Use when enabling OTel export, adding custom spans or metrics in services, debugging missing telemetry, looking up attribute names, deciding what's safe to put on a metric attribute vs. a span, or configuring or receiving usage reports.
 metadata:
   author: cyanheads
-  version: "1.25"
+  version: "1.29"
   audience: external
   type: reference
 ---
@@ -23,7 +23,7 @@ For the helper API surface (`withSpan`, `createCounter`, `createHistogram`, `bui
 
 ## Enabling export
 
-OTel is **off by default**. `OTEL_ENABLED=true` alone does nothing — you also need an OTLP endpoint. Without an endpoint the SDK is configured but nothing leaves the process.
+OTel is **off by default**. `OTEL_ENABLED=true` alone does nothing — you also need an OTLP endpoint. Without an endpoint the SDK is configured but no OTel data leaves the process. [Usage reports](#usage-reports) are a separate channel, off unless both the server and the user opt in.
 
 | Env var | Default | Purpose |
 |:--------|:--------|:--------|
@@ -65,7 +65,7 @@ Cloud platform detection auto-populates resource attributes:
 
 ## Flush at exit
 
-Spans batch and metrics push on a 15-second cycle, so a process that exits between cycles takes its telemetry with it. `ServerHandle.shutdown()` is the drain: it stops the transport, runs the `teardown` hook, then force-flushes traces and metrics through the OTLP exporters and closes the logger.
+Spans batch and metrics push on a 15-second cycle, so a process that exits between cycles takes its telemetry with it. `ServerHandle.shutdown()` is the drain: it stops the transport, sends the open [usage report](#usage-reports) window when reporting is on, runs the `teardown` hook, then force-flushes traces and metrics through the OTLP exporters and closes the logger.
 
 A failed flush is logged as a warning and the logger still closes, so the final log lines survive. The usual cause is an exporter that can't reach its collector and hits the 5 s OTel shutdown ceiling.
 
@@ -103,6 +103,23 @@ Every handler call gets a span. Nested operations (storage, graph, LLM) become c
 | `speech:stt` | Whisper provider | same as `speech:tts` |
 
 A handler that ends its round with `ctx.requestInput(...)` closes its span `OK` with `mcp.*.input_required` set — no recorded exception, no error-counter increment. Multi-round-trip input is protocol control flow, so it never inflates error rates; split on that attribute to tell an incomplete round from a completed call.
+
+### MCP request spans
+
+While the framework's OpenTelemetry SDK runs, every `McpServer` also turns on the MCP SDK's own instrumentation. It opens a server span for each request and notification the server receives — `tools/call <tool>`, `prompts/get <prompt>`, `resources/read`, `initialize`, `ping`, and the rest, except `notifications/message` — and a client span for each one it sends, under the `@modelcontextprotocol/server` instrumentation scope, following the OpenTelemetry semantic conventions for MCP:
+
+| Attribute | Carries |
+|:----------|:--------|
+| `mcp.method.name`, `mcp.protocol.version`, `mcp.session.id`, `jsonrpc.request.id` | the message and the session it belongs to (`jsonrpc.request.id` cut to 1,024 chars with `jsonrpc.request.id_length` when longer) |
+| `gen_ai.operation.name` (`execute_tool`), `gen_ai.tool.name`, `gen_ai.prompt.name` | the tool or prompt a call names (each cut to 1,024 chars with `*_length` when longer) |
+| `mcp.resource.uri`, `mcp.resource.uri_length` | the URI of a resource method, stripped and cut as on `resource_read:*` by `sdkSpanProcessor` ahead of the exporter |
+| `rpc.response.status_code`, `error.type` | the JSON-RPC error code, or `tool_error` for a tool result with `isError: true`; either sets the span to `ERROR` |
+
+The span and attribute names are experimental upstream while the MCP conventions are in development. The SDK records no tool arguments, tool results, or prompt arguments; it records JSON-RPC error messages and handler exception messages.
+
+Trace context crosses MCP messages in `params._meta` (SEP-414), the only carrier stdio has. A request whose `_meta` holds a `traceparent` parents its server span on the caller's span — linking the enclosing HTTP span when there is one — and the `tool_execution:*`, `resource_read:*`, and `prompt_generation:*` spans nest under it, so a client that propagates trace context sees the server's work inside its own trace. Messages the server sends carry what the global propagator writes: `traceparent` and `tracestate`, plus `baggage` under `NodeSDK`'s default propagators; `OTEL_PROPAGATORS=tracecontext` limits them to trace context.
+
+A process that registers its own OpenTelemetry SDK, leaving `OTEL_ENABLED` off, gets the framework's spans but not these: `sdkSpanProcessor` runs in the framework's span pipeline, so the SDK instrumentation follows it.
 
 ### The measured region
 
@@ -150,6 +167,8 @@ All custom metrics are namespaced `mcp.*` (or `process.*` / `http.client.*` wher
 | `mcp.prompt.output_bytes` | histogram | `bytes` | `mcp.prompt.name` (success only) |
 | `mcp.prompt.message_count` | histogram | `{messages}` | `mcp.prompt.name` |
 | `mcp.requests.active` | up/down counter | `{requests}` | — (in-flight handler executions, all three types) |
+| `mcp.server.operation.duration` | histogram | `s` | `mcp.method.name`, `mcp.protocol.version`, `gen_ai.operation.name`, `gen_ai.tool.name`, `gen_ai.prompt.name`, `network.transport`, `network.protocol.name`, `rpc.response.status_code`, `error.type` — every message the server receives, from the MCP SDK ([MCP request spans](#mcp-request-spans)) |
+| `mcp.client.operation.duration` | histogram | `s` | the same, for every request and notification the server sends, until its response or delivery |
 
 **Rejections and cancellations.** A call refused before the handler runs — argument validation (`-32602`) or the inline `auth` check (`-32005` missing scope, `-32006` no auth context) — never reaches the measured region, so it is absent from `mcp.tool.calls`, `mcp.tool.duration`, and `mcp.tool.errors` and counts once on `mcp.tool.rejections` instead, labelled with the code and category the caller received. `mcp.tool.outcome` separates a caller hang-up from a failure: `cancelled` for a `RequestCancelled` (`-32011`, always paired with `error_category="client"`), `error` for any other failure, `ok` for a success or an `input_required` round. `mcp.tool.success` and `error_category` keep their meaning, so existing `sum()` queries are unchanged. An error rate that excludes hang-ups filters on `mcp.tool.outcome!="cancelled"`; the failure rate a caller sees is `(errors + rejections) / (calls + rejections)`. Resources and prompts carry neither split.
 
@@ -249,6 +268,8 @@ Every framework log record carries `requestId`, `traceId`, `spanId`, and `tenant
 
 **Errors and nested data.** An `Error` anywhere in a record — under any key, at any depth, and the `err` field an error argument rides in the process log, which leads the record so a line the walk cuts still says what failed — is written as `type` (its `name`), `message`, `stack`, a string `code` (or an `McpError`'s numeric `code` and its `data`), and `cause` and an `AggregateError`'s `errors` in the same shape. A `cause` or member whose stack equals its parent's is written without it, so a rethrown `tryCatch` error and the original on its `cause` carry the throw-site stack once. No other own property is written, so a runtime's request URL (`path`, `input`) or file path (`sourceURL`) stays out of the log; a URL inside an error's own message is written as-is. Objects are kept through 15 levels below the record root, and one 16 levels down is written as `'[MaxDepth]'`. A reference back to an enclosing object is written as `'[Circular]'`. One walk writes at most 16 MiB (16,777,216 characters) of strings, field names, and primitives, repeated or not, each charged about the characters it writes (a string with its quotes, a field name with its quotes, colon, and comma), then writes `'[Truncated]'` — for a field name, `'[Truncated]': '[Truncated]'` — and stops: a 10 MB string is written whole and a 20 MB one is cut, and data a getter builds on every read with 50 fields of a 1,000-character string per object writes 16 MiB, not 284 MB. Repeated content — an object reached again through a shared reference and everything beneath it, or a string or field name of 1,024 characters or more written again — is also charged against 1,000,000 per record and written as `'[Truncated]'` where that runs out. A later repeat that still fits is written, so 20,000 rows sharing one `tags: []` come out whole, while a graph whose 17 objects each refer to the next three times writes 0.4 MB, not 380 MB. One walk also makes at most 400,000 reads — one per object, one per field or array element that is not an object (a redacted field included), ten per object 16 levels down — then writes `'[Truncated]'` and stops, which bounds data a getter, Proxy, or `toJSON()` builds on every read: 0.8 MB in milliseconds, not 308 MB in seconds, and 3.7 MB when each object it builds carries 200 numeric fields. A record of 100,000 distinct one-field objects takes half those reads and is written whole. A value whose read throws — a getter, a Proxy trap, a revoked Proxy — is written as `'[Unreadable]'`, and a class instance (`AbortSignal`, `Map`) is dropped unread. A key is redacted at every depth kept when some run of its adjacent words, joined, equals a sensitive field name, case and separators ignored. Words split at every character other than a letter or digit, at a lowercase letter followed by a capital, at the end of a run of capitals, and around each run of digits: `apiKey`, `API_KEY`, `x-api-key`, `accessToken`, `upstream_private_key`, and `apiKey2` are redacted, `max_tokens`, `MAX_TOKENS`, and `tokenizer` are not. A single word is also redacted when it ends with a sensitive name, or ends in `key` with one before that `key` (`DBPASSWORD`, `accesstoken`, `AWSSECRETACCESSKEY`), but not when it only starts with one (`PASSWORDLESS`, `PASSWORDHASH`) — `api-utils` `references/security.md` § Sensitive fields has the full rule. That walk is the only redaction, and `sanitization.setSensitiveFields` extends it. The correlation fields a record's context supplies at its root — `requestId`, `sessionId`, `tenantId`, `traceId`, `spanId`, `timestamp`, `operation` — are never redacted. An added name matching one (`session_id`, `id`) still redacts a caller's own key of that name, and the same key on `interactions.log`, which carries no record context. stderr, the files, and `interactions.log` write the same object. A record key named after a field either pino logger writes on its lines itself — `level`, `time`, `msg`, `env`, `version`, `pid`, and `hostname`, and `err` on a line carrying an error argument — is written as `data_<name>` in the process log and `interactions.log` alike (`data_data_<name>` when that name is taken too), so the line carries one of each, its own: a transport routes it by its own `level` (a caller's `level: 60` on an info record stays out of `error.log`), and a parser reads the server's `version`, not the caller's. The OTLP export writes it too, except the error argument, which goes out as the `exception.*` attributes (type, message, stack), so its `cause`, `code`, and `data` stay in the process log. The `ctx.log` mirror to the client applies the same bounds, markers, and matcher, and writes an `Error` as `{ type, message }` only.
 
+The MCP SDK's own diagnostics — an invalid tool name or `x-mcp-header` declaration, a schema it could not convert — are framework records too, at `warning` (or `debug`) under the operation `McpSdkDiagnostic`, never `console` lines.
+
 For domain logging inside handlers, use `ctx.log` (`debug`/`info`/`notice`/`warning`/`error`) — auto-includes `requestId`, `traceId`, `tenantId`, `spanId`. The completion log emitted at the end of every handler — at `info`, whatever the outcome — carries a `metrics` payload, with fields tuned to each surface:
 
 | Handler | Log message | `metrics` fields |
@@ -281,12 +302,45 @@ The record goes wherever the error record goes: stderr, `combined.log`, and OTLP
 
 ---
 
+## Usage reports
+
+A usage report is a JSON summary of a server's tool calls, sent to a receiver the server's author runs, so the author can see which tools run and how they fail on other people's machines. It is not OTel and works with `OTEL_ENABLED` off. Node/Bun only: `createWorkerHandler` accepts no `usageReporting` option, and a Worker's tool calls are never counted.
+
+**Two opt-ins.** The author passes `createApp({ usageReporting: { endpoint } })`. The framework has no default receiver, so a server without one sends nothing and never reads the user's variables. The user then sets `MCP_USAGE_REPORTING=true`. `DO_NOT_TRACK` set to anything but `0`/`false`/`no`/`off` turns reporting off regardless, and `MCP_USAGE_REPORTING_ENDPOINT` redirects the reports (`api-config` § Usage reports). An invalid author endpoint fails startup with a `ConfigurationError`; an invalid user value turns reporting off with one stderr warning. While reporting is on, one stderr line at startup names the endpoint's origin and path, never its query. The report's `server` is the `createApp` `name` / `version`, else the application root's `package.json`, never `MCP_SERVER_NAME` / `MCP_SERVER_VERSION`; with no application root, or no name and version, reporting stays off with a stderr line.
+
+**When it sends.** Counting starts before the transport serves its first call. Each send takes the open window and resets the counters, and a window with no tool calls sends nothing. A 24 h timer, `unref()`'d and armed once the transport is up, sends the window bounded at 5 s. At shutdown, a `usage-report` step right after `transport` and before `teardown` sends what is left, bounded at 1.5 s, on every shutdown path. One deadline covers the install-ID read, the HMAC, and the request.
+
+**The request.** One `POST` of `application/json` with `User-Agent: mcp-ts-core/<version>`, `redirect: 'error'`, `credentials: 'omit'`, and no retry. The response body is cancelled unread, and nothing in a response configures the server. The report is parsed against its strict schema first, and one that fails is dropped without a request. A failed or non-2xx send is logged at `debug`, with no endpoint and no payload.
+
+**The payload.** `schemaVersion: 1`, `.strict()` at every level. The schema is [`src/core/usageReporting/usageReport.ts`](https://github.com/cyanheads/mcp-ts-core/blob/main/src/core/usageReporting/usageReport.ts) in the framework source.
+
+| Field | Content |
+|:------|:--------|
+| `reportId`, `windowStart`, `windowEnd` | A random UUID per report; the window's ISO timestamps |
+| `installId`, `installIdPersistent` | The install ID's HMAC (below); `false` for a per-process ID, which receivers leave out of install counts |
+| `server`, `frameworkVersion`, `runtime`, `os`, `arch`, `transport` | `{ name, version }`; the framework's version; `{ name: 'node' \| 'bun', version }`; `process.platform`; `process.arch`; `stdio` or `http` |
+| `tools[]` | Each tool called in the window: `ok` (successes, `input_required` rounds, URL elicitations `-32042`), `cancelled` (`-32011`), `failed` (everything else, rejections before the handler included), `reasons` (failed calls by reason), and 13 `latencyBuckets` (bounds 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000 ms, inclusive, then overflow), filled only by measured calls, so a rejection before the handler adds none |
+| `failures[]` | One counted row per distinct kind of failure, at most 50; every field but `count` is the kind. `tool`, `count`, `code` (the JSON-RPC code the caller received), `category` (as in [Error category](#error-category)), `reason`, `errorConstructor`, `frame`, `upstreamStatus`, `issueCode`, `fieldPath` |
+| `failuresOverflow` | Failed calls whose kind arrived after the 50th row |
+
+- **`reason`** — a reason the tool declares in `errors[]`, or the framework's `invalid_arguments` / `client_capability_missing`, counts as itself; any other string counts as `undeclared`, since a thrown reason can carry caller input. `null` when the failure carries none. `reason`, `upstreamStatus` (an integer `data.status` in `100..599`), and the issue fields are read only from an `McpError`'s `data`.
+- **`issueCode` / `fieldPath`** — set only on an `invalid_arguments` row, from its first issue. The path is walked against the tool's declared input schema, never the arguments: a declared key is kept, a numeric step becomes `[]`, a `z.record()` or typed `.catchall()` key becomes `{}`, and the path stops at any other key and after 10 steps.
+- **`frame`** — `{ file, line, function }` for the first stack frame, top down, inside the application root once `file://` URLs and symlinks are resolved, whose relative path has no `..` and no `node_modules` segment; `file` is that relative path, `/`-separated. A frame whose path runs past 512 characters is skipped, and a function name over 256 characters is sent as `null`. `frame` is `null` when no frame qualifies within the runtime's default `Error.stackTraceLimit`, which the reporter leaves unchanged, or when the stack's header no longer matches the error's current `name` and `message`. The frame is parsed from `error.stack` as the error holds it, so stack text a server copies from elsewhere, such as an upstream error's `stack` assigned onto a local error, is read as if the runtime wrote it, and its function name is sent whenever its location resolves to a file inside the package.
+
+**Never sent:** argument values, outputs, error messages (they can echo input), upstream hosts and URLs, env values, hostnames, and file paths outside the server's own package, dependency paths under it included. The report is built from in-memory counters, never request data. The receiver still sees what any HTTP request shows it, such as the source IP address.
+
+**Install ID.** A random UUID in `$XDG_CONFIG_HOME/mcp-ts-core/install-id`, else `~/.config/mcp-ts-core/install-id` on POSIX and `%LOCALAPPDATA%\mcp-ts-core\install-id` on Windows, never derived from the machine. It is read, or created, on the first report a process sends: the file with an exclusive create and mode `0600`, a directory it creates with mode `0700`, so concurrent server processes share one. Deleting the file gives the next process a new one. A relative `XDG_CONFIG_HOME`, an unwritable location, or file content that is not a UUID gives a per-process ID and `installIdPersistent: false`. Only base64url HMAC-SHA-256, keyed with the ID, over the receiver's origin is sent (43 characters), so two receivers cannot match one install.
+
+**Telling users.** A server that sets `usageReporting` documents it in its README and `.env.example` with the text in `polish-docs-meta` `references/readme.md` § Usage reports, and the release that turns it on uses the changelog and tag wording in `git-wrapup` step 5.
+
+---
+
 ## Custom instrumentation
 
 Need a span or metric for your own service? Use the helpers from `@cyanheads/mcp-ts-core/utils` (full signatures in `api-utils` → `Telemetry`):
 
 ```ts
-import { withSpan, createCounter, createHistogram } from '@cyanheads/mcp-ts-core/utils';
+import { createCounter, createHistogram, withSpan } from '@cyanheads/mcp-ts-core/utils';
 
 const myOps = createCounter('myservice.operations', 'My service ops', '{ops}');
 const myDuration = createHistogram('myservice.duration', 'My service duration', 'ms');

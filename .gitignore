@@ -31,7 +31,7 @@ yarn-error.log*
 dist/
 *.tsbuildinfo
 .tsbuildinfo
-.tsbuildinfo.scripts
+.tsbuildinfo.*
 *.js.map
 *.d.ts.map
 *.tgz
@@ -41,6 +41,7 @@ dist/
 # =============================================================================
 coverage/
 !coverage/coverage-final.json
+.vitest/
 
 # =============================================================================
 # LOGS & DATABASES

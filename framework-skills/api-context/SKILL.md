@@ -4,7 +4,7 @@ description: >
   Canonical reference for the unified `Context` object passed to every tool and resource handler in `@cyanheads/mcp-ts-core`. Covers the full interface, its `RequestContext` base, all sub-APIs (`ctx.log`, `ctx.state`, `ctx.requestInput`, `ctx.inputs`, `ctx.clientCapabilities`, `ctx.enrich`, `ctx.content`), and when to use each.
 metadata:
   author: cyanheads
-  version: "2.19"
+  version: "2.21"
   audience: external
   type: reference
 ---
@@ -102,8 +102,8 @@ interface Context extends RequestContext {
 `Context extends RequestContext`. There is a single request-shape type; the handler-facing `Context` adds handler-only surfaces (`log`, `state`, `signal`, `requestInput`, `inputs`, `clientCapabilities`, `enrich`, `content`, `uri`) on top of it and redeclares none of the identity fields. A handler's `ctx` is therefore assignable anywhere a `RequestContext` is — services, storage, the framework logger — with no slice helper and no cast.
 
 ```ts
-import { requestContextService, withExtra } from '@cyanheads/mcp-ts-core/utils';
 import type { RequestContext } from '@cyanheads/mcp-ts-core/utils';
+import { requestContextService, withExtra } from '@cyanheads/mcp-ts-core/utils';
 
 // A service typed against RequestContext accepts a handler ctx directly.
 async function fetchUser(id: string, ctx: RequestContext) { /* … */ }
@@ -879,7 +879,7 @@ async handler(input, ctx) {
 | `truncationCeiling` | `number` | Only when `ceiling` is passed |
 | `notice` | `string` | Via `guidance` or a generated default; **last-wins** — a handler with multiple notice sources (e.g. both truncation and empty-result) should compose them into one string passed as `guidance`, or call `truncated()` after the other notice calls. |
 
-The `capped-list-no-truncation` lint rule fires when a cap-like input + array output shape is present without any of: `truncated` or `totalCount` in the declared `enrichment`, or `truncated` or `totalCount` in `output`. Using `ctx.enrich.total(n)` (writes `totalCount`) is also recognized as honest disclosure.
+The `capped-list-no-truncation` lint rule fires when a cap-like input + array output shape is present without any of: `truncated` or `totalCount` in the declared `enrichment` or at the `output` root, or a continuation field there (`nextCursor`, `nextOffset`, `nextPageToken`, or `hasMore`, camelCase or snake_case). Using `ctx.enrich.total(n)` (writes `totalCount`) is also recognized as honest disclosure.
 
 See `add-tool`'s **Tool Response Design** and `framework-skills/api-linter` (`enrichment-*` rules) for the full pattern. Test enrichment with `getEnrichment(ctx)` from `@cyanheads/mcp-ts-core/testing`.
 

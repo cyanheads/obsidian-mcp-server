@@ -19,7 +19,15 @@
  * // bun scripts/prune-musl-packages.ts
  * @module scripts/prune-musl-packages
  */
-import { existsSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -50,25 +58,61 @@ export function isMuslOnly(manifest: Pick<Manifest, 'libc'>): boolean {
   return libc.includes('musl') && !libc.includes('glibc');
 }
 
+function isRealDir(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRealFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 /**
  * Deletes every musl-only package under `nodeModules`, plus the symlinks into
  * them. Symlinks are never followed, so each package is visited once, at its
  * real directory.
  */
 export function pruneMuslPackages(nodeModules: string): PruneResult {
+  const root = resolve(nodeModules);
   const removed: PrunedPackage[] = [];
   const links: string[] = [];
 
   const visitPackage = (dir: string): void => {
     const manifestPath = join(dir, 'package.json');
-    if (!existsSync(manifestPath)) return;
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Manifest;
+    if (!isRealFile(manifestPath)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    } catch {
+      return;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return;
+    const manifest = parsed as Partial<Manifest>;
     if (isMuslOnly(manifest)) {
-      removed.push({ dir, name: manifest.name, version: manifest.version });
+      removed.push({
+        dir,
+        name: typeof manifest.name === 'string' ? manifest.name : '<unknown>',
+        version: typeof manifest.version === 'string' ? manifest.version : '<unknown>',
+      });
       return;
     }
     const nested = join(dir, 'node_modules');
-    if (existsSync(nested)) scanNodeModules(nested);
+    if (isRealDir(nested)) scanNodeModules(nested);
   };
 
   /** Visits each package position of a `node_modules` directory: `<name>` and `@scope/<name>`. */
@@ -78,7 +122,11 @@ export function pruneMuslPackages(nodeModules: string): PruneResult {
       if (entry.isSymbolicLink()) links.push(path);
       else if (!entry.isDirectory()) continue;
       else if (entry.name === '.bun') scanBunStore(path);
-      else if (entry.name.startsWith('@')) {
+      else if (entry.name === '.bin') {
+        for (const bin of readdirSync(path, { withFileTypes: true })) {
+          if (bin.isSymbolicLink()) links.push(join(path, bin.name));
+        }
+      } else if (entry.name.startsWith('@')) {
         for (const scoped of readdirSync(path, { withFileTypes: true })) {
           const scopedPath = join(path, scoped.name);
           if (scoped.isSymbolicLink()) links.push(scopedPath);
@@ -96,17 +144,20 @@ export function pruneMuslPackages(nodeModules: string): PruneResult {
         entry.name === 'node_modules'
           ? join(store, entry.name)
           : join(store, entry.name, 'node_modules');
-      if (existsSync(modules)) scanNodeModules(modules);
+      if (isRealDir(modules)) scanNodeModules(modules);
     }
   };
 
-  scanNodeModules(nodeModules);
+  scanNodeModules(root);
 
+  const removedRealDirs = removed.map(({ dir }) => safeRealpath(dir));
   const insideRemoved = (target: string): boolean =>
-    removed.some(({ dir }) => target === dir || target.startsWith(`${dir}${sep}`));
-  const unlinked = links.filter((path) =>
-    insideRemoved(resolve(dirname(path), readlinkSync(path))),
-  );
+    removed.some(({ dir }) => target === dir || target.startsWith(`${dir}${sep}`)) ||
+    removedRealDirs.some((dir) => target === dir || target.startsWith(`${dir}${sep}`));
+  const unlinked = links.filter((path) => {
+    const rawTarget = resolve(dirname(path), readlinkSync(path));
+    return insideRemoved(rawTarget) || insideRemoved(safeRealpath(rawTarget));
+  });
   for (const { dir } of removed) rmSync(dir, { recursive: true, force: true });
   for (const path of unlinked) rmSync(path);
   return { removed, unlinked };
@@ -141,6 +192,9 @@ function main(): number {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url))
+) {
   process.exit(main());
 }

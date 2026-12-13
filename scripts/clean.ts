@@ -16,14 +16,18 @@
  * // Custom directories:
  * // bun run scripts/clean.ts temp coverage
  */
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { readdir, rm } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { basename, dirname, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 interface CleanResult {
   dir: string;
   reason?: string;
   status: 'cleaned' | 'skipped' | 'error';
 }
+
+type PlannedTarget = { dir: string; dirPath: string } | { dir: string; error: string };
 
 /**
  * A TypeScript build-info file: the plain `.tsbuildinfo`, a `<name>.tsbuildinfo`,
@@ -38,6 +42,20 @@ const BUILD_INFO_FILE = /\.tsbuildinfo(\.[^.]*)?$/;
  * tsconfigs in `config/` leaves build info there rather than at the root.
  */
 const BUILD_INFO_DIRS = ['.', 'config'];
+
+function safeRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return safeRealpath(resolve(entry)) === safeRealpath(fileURLToPath(import.meta.url));
+}
 
 /** Every build-info file under the scanned directories, as root-relative paths. */
 async function findBuildInfoFiles(root: string): Promise<string[]> {
@@ -58,8 +76,77 @@ async function findBuildInfoFiles(root: string): Promise<string[]> {
 }
 
 /**
+ * Resolves `resolved` against symlinks by walking up to the nearest existing
+ * ancestor, canonicalizing it with `realpathSync`, and rejoining the remaining
+ * segments. When the target itself is a symlink, only its parent chain is
+ * canonicalized so `rm` can unlink the symlink itself without following it,
+ * while traversal through an escaping symlink (`link/sub`) is rejected.
+ */
+function canonicalizeWithinRoot(
+  resolved: string,
+  canonicalRoot: string,
+  rootPrefix: string,
+  rawDir: string,
+): string {
+  let targetIsSymlink = false;
+  try {
+    targetIsSymlink = lstatSync(resolved).isSymbolicLink();
+  } catch {
+    // Target does not exist or an ancestor is not a directory; check ancestors below.
+  }
+
+  const startPath = targetIsSymlink ? dirname(resolved) : resolved;
+  const trailing: string[] = [];
+  let cursor = startPath;
+
+  while (true) {
+    try {
+      const canonicalAncestor = realpathSync(cursor);
+      const canonical =
+        trailing.length > 0 ? resolve(canonicalAncestor, ...trailing) : canonicalAncestor;
+      if (targetIsSymlink) {
+        if (canonical !== canonicalRoot && !canonical.startsWith(rootPrefix)) {
+          throw new Error(`Path escapes project root: ${rawDir}`);
+        }
+        return resolve(canonical, basename(resolved));
+      }
+      if (!canonical.startsWith(rootPrefix)) {
+        throw new Error(`Path escapes project root: ${rawDir}`);
+      }
+      return canonical;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw error;
+      }
+      // Reject traversal through a dangling symlink whose target escapes root.
+      try {
+        if (lstatSync(cursor).isSymbolicLink()) {
+          const linkTarget = resolve(safeRealpath(dirname(cursor)), readlinkSync(cursor));
+          if (linkTarget !== canonicalRoot && !linkTarget.startsWith(rootPrefix)) {
+            throw new Error(`Path escapes project root: ${rawDir}`);
+          }
+        }
+      } catch (lstatError) {
+        const lstatCode = (lstatError as NodeJS.ErrnoException).code;
+        if (lstatCode !== 'ENOENT' && lstatCode !== 'ENOTDIR') {
+          throw lstatError;
+        }
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        throw new Error(`Path escapes project root: ${rawDir}`);
+      }
+      trailing.unshift(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
  * Validates that a resolved path stays within the project root.
- * Rejects absolute paths, '..' traversal, and paths that escape cwd.
+ * Rejects absolute paths, '..' traversal, and paths (including symlink chains)
+ * that escape the canonical root.
  */
 function validatePath(dir: string, root: string): string {
   if (!dir || dir.trim() === '') {
@@ -71,37 +158,57 @@ function validatePath(dir: string, root: string): string {
   if (dir.split(/[/\\]/).includes('..')) {
     throw new Error(`Path traversal not allowed: ${dir}`);
   }
-  const resolved = resolve(root, dir);
-  if (!resolved.startsWith(root + sep)) {
+  const canonicalRoot = realpathSync(root);
+  const rootPrefix = canonicalRoot.endsWith(sep) ? canonicalRoot : canonicalRoot + sep;
+  const resolved = resolve(canonicalRoot, dir);
+  if (!resolved.startsWith(rootPrefix)) {
     throw new Error(`Path escapes project root: ${dir}`);
   }
-  return resolved;
+  return canonicalizeWithinRoot(resolved, canonicalRoot, rootPrefix, dir);
 }
 
 const clean = async (): Promise<void> => {
   try {
     const root = process.cwd();
     const args = process.argv.slice(2);
-    const buildInfoFiles = await findBuildInfoFiles(root);
-    const dirsToClean = [...new Set(args.length > 0 ? args : ['dist', 'logs', ...buildInfoFiles])];
+    const rawTargets = [
+      ...new Set(args.length > 0 ? args : ['dist', 'logs', ...(await findBuildInfoFiles(root))]),
+    ];
 
-    console.log(`Cleaning directories: ${dirsToClean.join(', ')}`);
+    const seenPaths = new Set<string>();
+    const plan: PlannedTarget[] = [];
+    for (const dir of rawTargets) {
+      try {
+        const dirPath = validatePath(dir, root);
+        if (seenPaths.has(dirPath)) continue;
+        seenPaths.add(dirPath);
+        plan.push({ dir, dirPath });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        plan.push({ dir, error: message });
+      }
+    }
 
-    const results = await Promise.all(
-      dirsToClean.map(async (dir): Promise<CleanResult> => {
-        try {
-          const dirPath = validatePath(dir, root);
-          await rm(dirPath, { recursive: true });
-          return { dir, status: 'cleaned' };
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-            return { dir, status: 'skipped', reason: 'does not exist' };
-          }
-          const message = error instanceof Error ? error.message : String(error);
-          return { dir, status: 'error', reason: message };
+    console.log(`Cleaning directories: ${plan.map((item) => item.dir).join(', ')}`);
+
+    const results: CleanResult[] = [];
+    for (const item of plan) {
+      if ('error' in item) {
+        results.push({ dir: item.dir, status: 'error', reason: item.error });
+        continue;
+      }
+      try {
+        await rm(item.dirPath, { recursive: true, force: false });
+        results.push({ dir: item.dir, status: 'cleaned' });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          results.push({ dir: item.dir, status: 'skipped', reason: 'does not exist' });
+          continue;
         }
-      }),
-    );
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({ dir: item.dir, status: 'error', reason: message });
+      }
+    }
 
     let hasErrors = false;
     for (const { dir, status, reason } of results) {
@@ -124,4 +231,6 @@ const clean = async (): Promise<void> => {
   }
 };
 
-void clean();
+if (isDirectRun()) {
+  void clean();
+}

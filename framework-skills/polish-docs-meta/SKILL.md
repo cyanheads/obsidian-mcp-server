@@ -4,7 +4,7 @@ description: >
   Finalize documentation and project metadata for a ship-ready MCP server. Use after implementation is complete, tests pass, and devcheck is clean. Safe to run at any stage — each step checks current state and only acts on what still needs work.
 metadata:
   author: cyanheads
-  version: "2.27"
+  version: "2.30"
   audience: external
   type: workflow
 ---
@@ -59,6 +59,8 @@ The bold header tagline (the `<b>` text inside the first `<p>`) must match the `
 ### 3. Agent Protocol (CLAUDE.md / AGENTS.md)
 
 Update the project's agent protocol file to reflect the actual server. Scope is the project-root `CLAUDE.md` / `AGENTS.md` only — **do not edit `framework-skills/*/SKILL.md` or their `references/` files**. Those are external skill files synced from `@cyanheads/mcp-ts-core` and get overwritten on the next `maintenance` refresh.
+
+When both root protocol files are present, apply the same edits to both and verify they are byte-identical with `cmp CLAUDE.md AGENTS.md`.
 
 Read `references/agent-protocol.md` for the full update checklist, then review the current file and address what's stale or missing:
 
@@ -118,16 +120,7 @@ Common keywords shared across MCP servers (e.g., `mcp`, `mcp-server`, `model-con
 
 ### 8. `bunfig.toml`
 
-Verify a `bunfig.toml` exists at the project root. If not, create one:
-
-```toml
-[install]
-auto = "fallback"
-frozenLockfile = false
-
-[run]
-bun = true
-```
+Verify a `bunfig.toml` exists at the project root. If not, copy the framework's template, `node_modules/@cyanheads/mcp-ts-core/templates/_bunfig.toml`, to `bunfig.toml`. It blocks package versions under a day old (the framework excepted), runs the Socket install scanner (`@socketsecurity/bun-security-scanner` in `devDependencies`), and sets `[run] bun = true`, so scripts and Vitest workers run on Bun.
 
 ### 9. Changelog
 
@@ -191,7 +184,7 @@ If `.codex-plugin/plugin.json` exists, verify it's populated and in sync with `p
 
 If `.codex-plugin/mcp.json` exists, verify the server-name key is the unscoped `package.json` `name`, the `npx -y` install arg is the full `package.json` `name`, `env` carries only fixed values (`MCP_TRANSPORT_TYPE`), and `env_vars` lists every user-supplied variable from the server config schema (API keys, contact emails, instance URLs) so Codex forwards it from the user's environment.
 
-If root `plugin.json` exists (Agent Plugins 1.0.0, read by Codex, Cursor, GitHub Copilot, VS Code, and Kiro), verify `$schema` is `https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`, it carries only `$schema`, `name`, `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` (no `extensions`), `name` is the unscoped `package.json` `name`, and the metadata matches `package.json`. Root `mcp.json` beside it carries `$schema` `https://agent-plugins.org/schemas/1.0.0/mcp.schema.json` and one `"type": "stdio"` entry keyed by the unscoped name, with `env` identical to `.codex-plugin/mcp.json`'s — fixed values only. Keep both overlays and the `.codex-plugin/plugin.json` `"mcpServers": "./.codex-plugin/mcp.json"` pointer: Codex forwards `env_vars` to the root server only through it.
+If root `plugin.json` exists (Agent Plugins 1.0.0, read by Codex, GitHub Copilot, VS Code, and Kiro), verify `$schema` is `https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`, it carries only `$schema`, `name`, `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` (no `extensions`), `name` is the unscoped `package.json` `name`, and the metadata matches `package.json`. Root `mcp.json` beside it carries `$schema` `https://agent-plugins.org/schemas/1.0.0/mcp.schema.json` and one `"type": "stdio"` entry keyed by the unscoped name, with `env` identical to `.codex-plugin/mcp.json`'s — fixed values only. Keep both overlays and the `.codex-plugin/plugin.json` `"mcpServers": "./.codex-plugin/mcp.json"` pointer: Codex forwards `env_vars` to the root server only through it.
 
 If `.claude-plugin/plugin.json` exists, apply the same checks: `name` (unscoped), `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`, `$schema` set to `https://json.schemastore.org/claude-code-plugin-manifest.json`. Verify the inline `mcpServers` entry key is the unscoped name and its `npx -y` install arg is the full `package.json` `name`. Every user-supplied variable is declared under `userConfig` — `type: "string"`, `title`, `description`, `sensitive: true` for keys and tokens, and either `required: true` or `default: ""` so a blank answer reaches the server as empty rather than as the literal placeholder — and referenced from `env` as `"KEY": "${user_config.<option>}"`. Run `claude plugin validate .` after editing.
 
@@ -212,8 +205,8 @@ After packing and cleaning finish, inspect the archive entry list and verify tho
 
 **`package.json` scripts:**
 
-- `bundle` — builds the `.mcpb` (`mcpb pack`, then `scripts/clean-mcpb.ts` prunes dev deps and strips four classes of `node_modules/**` content: dependency-shipped agent docs, platform-specific native bindings, node-gyp build output beside a `binding.gyp`, and build-only package files such as the framework's `changelog/`, `scripts/`, and `templates/`)
-- `lint:packaging` — validates `manifest.json` ↔ `server.json` env var consistency, `.mcpbignore` coverage and the built bundle's content, the published root `skills/` tree when present, version parity for `manifest.json`, the plugin manifests, and the README badge, the launch shape of `server.json` npm entries (no `run start:*` arguments; a `streamable-http` entry sets `MCP_TRANSPORT_TYPE` to `"value": "http"`), and the Dockerfile's stages: a stage not pinned to `$BUILDPLATFORM` must not run JavaScript while building — no `bun run build`, `bun -e`, or script, and no `bun install` once `bunfig.toml` is in the stage (run by `devcheck`, which gates the step on `manifest.json`, a plugin manifest, `.mcpbignore`, `README.md`, `Dockerfile`, `server.json`, or root `skills/`)
+- `bundle` — builds the `.mcpb` (`mcpb pack`, then `scripts/clean-mcpb.ts` prunes dev deps and strips five classes of `node_modules/**` content: dependency-shipped agent docs, platform-specific native bindings, node-gyp build output beside a `binding.gyp`, build-only package files such as the framework's `changelog/`, `scripts/`, and `templates/`, and dependency test suites — `test/`, `tests/`, `__tests__/` at a package root and `*.test.*` / `*.spec.*` scripts)
+- `lint:packaging` — validates the `package.json` `author`, `manifest.json` ↔ `server.json` env var consistency, `.mcpbignore` coverage and the built bundle's content, the published root `skills/` tree when present, version parity for `manifest.json`, the plugin manifests, and the README badge, the launch shape of `server.json` npm entries (no `run start:*` arguments; a `streamable-http` entry sets `MCP_TRANSPORT_TYPE` to `"value": "http"`), and the Dockerfile's stages: a stage not pinned to `$BUILDPLATFORM` must not run JavaScript while building — no `bun run build`, `bun -e`, or script, and no `bun install` once `bunfig.toml` is in the stage (run by `devcheck`, which gates the step on `manifest.json`, a plugin manifest, `.mcpbignore`, `README.md`, `Dockerfile`, `server.json`, or root `skills/`)
 
 **Cross-file consistency:**
 
@@ -232,7 +225,7 @@ After packing and cleaning finish, inspect the archive entry list and verify tho
 
 - The static version badge (`img.shields.io/badge/Version-<x.y.z>-`) must carry the `package.json` `version` — `lint:packaging` enforces the match, and errors on a badge whose segment is not a readable version. shields.io escapes a literal `-` as `--`, so a prerelease is written `Version-0.14.0--rc.1-`. A live `img.shields.io/npm/v/<pkg>` badge cannot drift and is skipped
 - If `manifest.json` exists, the README should include the Claude Desktop install badge linking to `releases/latest/download/<name>.mcpb`
-- If the package is published to npm, include Cursor and VS Code install badges
+- If the package is published to npm, include Codex and GitHub Copilot install badges
 - See `references/readme.md` for badge format and config generation commands
 
 ### 12. `LICENSE`

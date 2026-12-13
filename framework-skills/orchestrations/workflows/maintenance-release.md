@@ -93,7 +93,7 @@ Audit categories (sub-agent prompt enumerates):
 - **Cross-target consistency** — if a feature shows up in 3 of 5 Phase 1 summaries, the other 2 likely missed it
 - **Error code semantics** — `InvalidParams` only for malformed JSON-RPC params shape; `ValidationError` for domain validation; `NotFound` for missing entities
 - **Description alignment** — `package.json`, `manifest.json`, `server.json` (≤100 char), README header, GH repo description should be consistent
-- **README install badges** — Claude Desktop `.mcpb`, Cursor deeplink, VS Code deeplink — present when `manifest.json` exists
+- **README install badges** — Claude Desktop `.mcpb`, Codex, GitHub Copilot — present when `manifest.json` exists, in the form `polish-docs-meta` `references/readme.md` gives (a Cursor or VS Code badge left from an earlier template is replaced by the Codex or GitHub Copilot one)
 
 Exit gate: `bun run rebuild && bun run devcheck && bun run test` after fixes.
 

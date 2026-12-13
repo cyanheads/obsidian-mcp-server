@@ -24,7 +24,7 @@ Use after reading `../SKILL.md`. Drives one or more freshly-scaffolded MCP serve
 1. **Target list** — absolute paths and intended GitHub owner/org per target
 2. **`gh auth status`** — Phase 1 creates GH repos
 3. **`npm whoami`** — required if Phase 18 publishes publicly
-4. **API key inventory** per target — Phase 11 (field-test loop) skips targets without keys
+4. **API key inventory** per target — identify which upstreams are keyless and confirm access to any required credentials before building
 5. **Gold-standard reference(s)** — repo(s) the `polish-docs-meta` phase anchors on for README/metadata style. Skip the phase if no anchor exists in the ecosystem.
 
 ## Versioning strategy
@@ -65,7 +65,7 @@ Each phase's Objective column is the goal state per target — the verifiable en
 | 9 | Design ↔ implementation check | Every surface element in `docs/design.md` has a definition (or `docs/design.md` updated to reflect what shipped) | parallel fanout or orchestrator-direct | gate-free |
 | 10 | Build commit | Build work committed and pushed | parallel fanout | gate-free |
 | 11 | Field-test loop (optional) | Live API surface exercised; valid findings filed and fixed (or skipped with note) | conditional | gate-free |
-| 12 | Simplify | `code-simplifier` applied; `devcheck` + `test` green — last source-code modification | parallel fanout | gate-free |
+| 12 | Simplify | `code-simplifier` applied; `devcheck` + `test` green | parallel fanout | gate-free |
 | 13 | Polish docs/meta | README, metadata, and agent protocol aligned to gold-standard reference | parallel fanout | gate-free |
 | 14 | Security pass | `security-pass` findings addressed; no open security gaps | parallel fanout | gate-free |
 | 15 | Final-state check | `rebuild` + `devcheck` + `test:all` + `lint:packaging` green; LICENSE present; no unfinished TODO/FIXME | orchestrator-direct | gate-free |
@@ -73,7 +73,7 @@ Each phase's Objective column is the goal state per target — the verifiable en
 | 17 | Final wrap-up | Launch version (typically v0.1.1) release commit on top of the stack — on `main`, or on a pushed `release/<version>` branch with the PR open in release PR mode; no tag | parallel fanout (Bash git only) | **barrier** — release authorization required before push and publish |
 | 18 | Release | Repo public when the release is public; merged (release PR mode), tagged, pushed, and published per scope; tag annotation passes `bun run release:github -- --check`, so the GitHub Release renders a flat headline digest; artifacts reachable | parallel fanout or serial (per npm 2FA mode) | — |
 
-Phase 11 is optional. Phase 12 is the last phase that modifies source code — everything after is docs/metadata/verification.
+Run Phase 11 whenever the live upstream is accessible, including keyless APIs.
 
 ## Phase notes
 
@@ -105,10 +105,10 @@ Sub-agents will exhaust context on targets with 4+ tools — work persists to di
 For each tool / resource / prompt named in `docs/design.md`, verify a definition file exists in `src/mcp-server/{tools,resources,prompts}/definitions/`. For missing surface, decide: implement it (spawn a narrow-scope sub-agent), drop it from the design (update `docs/design.md`), or defer to a follow-up (record in the Decisions Log). This is orchestration glue — small enough that the orchestrator can run it directly for N ≤ 3, fan out for larger N.
 
 ### Phase 11: Field-test loop (optional)
-When the upstream API supports live testing and an API key is available, run Phases 1–5 of `field-test-fix.md` as a sub-loop here (field-test → triage → fix → verify → loop decision). Skip its Phase 6 wrap-up + release: the fixes stay in the working tree and land in the next checkpoint commit. Its Phase 7 issue cleanup runs after the Phase 18 launch, since nothing else closes the issues the loop filed. Skip with a note if blocked.
+When the upstream API supports live testing and any required credentials are available, run Phases 1–5 of `field-test-fix.md` as a sub-loop here (field-test → triage → fix → verify → loop decision). Skip its Phase 6 wrap-up + release: the fixes stay in the working tree and land in the next checkpoint commit. Its Phase 7 issue cleanup runs after the Phase 18 launch, since nothing else closes the issues the loop filed. Skip with a note if blocked.
 
 ### Phase 12: Simplify
-Last phase that modifies source code. Everything after is docs/metadata/verification.
+Finish planned source cleanup here. If security review or release-branch checks lead to a source fix, rebuild and repeat the final gates and live tool calls against the updated build before publishing.
 
 ### Phase 15: Final-state check
 Orchestrator-direct mechanical verification per target: `bun run rebuild`, `bun run devcheck`, `bun run test:all` (or `test`), `bun run lint:packaging`. `LICENSE` present. No `TODO`/`FIXME` indicating unfinished work. `CHANGELOG.md` current. `docs/tree.md` reflects current structure. Fix anything red before Phase 16; this is verification, not a sub-agent task.

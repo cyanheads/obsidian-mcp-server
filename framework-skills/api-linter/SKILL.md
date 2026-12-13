@@ -4,7 +4,7 @@ description: >
   MCP definition linter rules reference. Use when `bun run lint:mcp` or `bun run devcheck` reports a lint error or warning (`format-parity`, `schema-is-object`, `name-format`, `server-json-*`, etc.) and you need to understand the rule, its severity, and how to fix it. Every rule ID the linter emits has an entry in this doc.
 metadata:
   author: cyanheads
-  version: "1.25"
+  version: "1.27"
   audience: external
   type: reference
 ---
@@ -27,8 +27,8 @@ Both surface the same `LintReport` from `validateDefinitions()` (exported from `
 **Imports (if you need to run the linter programmatically):**
 
 ```ts
+import type { LintDiagnostic, LintReport } from '@cyanheads/mcp-ts-core/linter';
 import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
-import type { LintReport, LintDiagnostic } from '@cyanheads/mcp-ts-core/linter';
 
 const report = validateDefinitions({ tools, resources, prompts, serverJson, packageJson });
 if (!report.passed) process.exit(1);
@@ -55,6 +55,7 @@ Grouped by family. Jump to any rule ID via its anchor.
 | Error contract (structural) | `error-contract-type`, `error-contract-empty`, `error-contract-entry-type`, `error-contract-code-type`, `error-contract-code-unknown`, `error-contract-code-unknown-error`, `error-contract-reason-required`, `error-contract-reason-format`, `error-contract-reason-unique`, `error-contract-when-required`, `error-contract-retryable-type`, `error-contract-severity-unknown`, `error-contract-recovery-required`, `error-contract-recovery-empty`, `error-contract-recovery-min-words` | [Error contract rules](#error-contract-rules) |
 | Error contract (conformance) | `error-contract-conformance`, `error-contract-prefer-fail`, `error-contract-unthrown` | [Error contract rules](#error-contract-rules) |
 | Enrichment | `enrichment-type`, `enrichment-empty`, `enrichment-field-type`, `enrichment-output-collision`, `enrichment-prefer-block`, `enrichment-trailer-render`, `enrichment-trailer-orphan`, `enrichment-trailer-unknown-field`, `capped-list-no-truncation` | [Enrichment rules](#enrichment-rules) |
+| Suggestions | `next-tool-suggestions-shape` | [Suggestion rules](#suggestion-rules) |
 | server.json | ~40 rules prefixed `server-json-*` | [server.json rules](#server-json-rules) |
 
 ---
@@ -90,20 +91,23 @@ Fires when a discovered definition file (`*.tool.ts`, `*.resource.ts`, `*.prompt
 
 ## Format parity
 
-Why this family exists: different MCP clients forward different surfaces of a tool response to the model. Claude Code reads `structuredContent` (from your handler's return value, typed by `output`). Claude Desktop reads `content[]` (from your `format()` function). Every field must be visible on both surfaces or one class of client sees less than another. The linter enforces this by synthesizing a sample value where every leaf is a uniquely identifiable sentinel, calling `format()` once, then verifying each sentinel (or its key name, for permissive types like booleans) appears in the rendered text.
+Why this family exists: different MCP clients forward different surfaces of a tool response to the model. Claude Code reads `structuredContent` (from your handler's return value, typed by `output`). Claude Desktop reads `content[]` (from your `format()` function). Every field must be visible on both surfaces or one class of client sees less than another. The linter enforces this by synthesizing sample values where every leaf is a uniquely identifiable sentinel, calling `format()` on each sample, then verifying each sentinel (or its key name, for permissive types like booleans) appears in the rendered text.
+
+**How many samples.** `format()` runs `count(output)` times, where `count` is 1 for a leaf, the element's count for an array or record, the sum of its branches' counts for a union, and the largest child count for an object or tuple (a node past the [depth limit](#format-parity-depth-limit) counts 1). A schema with no union is checked against one sample. Sibling fields share samples: sample `i` gives each object field and tuple item its own sample `i mod count(child)`, and each union branch owns a consecutive run of indexes, so together the samples reach every branch of every union at any depth.
 
 **How leaves are matched.** Two strategies, picked by leaf type:
 
 | Leaf type | Sentinel | Match |
 |:--|:--|:--|
-| string | `MCPPARITY<path>` — alphanumeric only | substring, anywhere in the rendered text |
+| string, `z.unknown()`, `z.any()` | `MCPPARITY<n>Z` — alphanumeric only; `<n>` numbers the sample's string leaves and `Z` closes it, so no sentinel occurs inside another | substring, anywhere in the rendered text |
 | number / int / bigint | a large distinctive integer | substring, retried against locale digit grouping (`900,000,001` → `900000001`) |
 | boolean, enum member, literal, unrecognized type | the value the schema dictates (`true`, the first enum member, the literal) | **delimited token** — must not be flanked by another alphanumeric or `_`; falls back to the field's key name as a whole word or camelCase segment |
 
-Two consequences worth knowing when writing a `format()`:
+Three consequences worth knowing when writing a `format()`:
 
 - **The string sentinel is alphanumeric so escaping does not break it.** `content[]` is markdown carrying upstream text you do not control, so escaping at the render boundary is correct — and it leaves an alphanumeric probe byte-identical. Escape a character only where it would change rendering, per CommonMark/GFM rules: intraword `_` (`snake_case`) and a `<` that cannot open a tag (`p<0.05`) stay raw. Agents read `content[]` as text and copy spans out of it, so a blanket escape set turns into backslash noise in their output. Markdown escaping, HTML escaping, and URL encoding all pass. You never need to carve an exception into your escape set to keep `lint:mcp` green.
 - **Schema-dictated values must render as their own token.** A required `kind: z.enum(['full', 'outline'])` that `format()` never renders is not satisfied by the letters `full` appearing inside a longer word elsewhere in the output — `case_name_full`, `inactive`, `listing`. Render the field, or render its key name as a label.
+- **An untyped value must render its value.** A `z.unknown()` or `z.any()` field — a `z.record(z.string(), z.unknown())` value included — takes a string sentinel, so `JSON.stringify` or `String()` of the value passes and printing only its key name does not. A `format()` that reads the value as an object (`Object.keys(row)`) renders nothing of the sentinel and fails on that field. Render a record by iterating its own entries (`Object.entries(row)`). A lookup by keys taken from a sibling field (`columns.map((c) => row[c.name])`) gets `undefined` on every sample, since the synthetic record's key never matches the sibling's sentinel, and fails on the record. When that lookup is the rendering the tool needs, apply the [dynamic upstream data](#dynamic-upstream-data) escape hatch to the record alone: a `z.object({}).passthrough()` element declares no fields to check.
 
 ### format-parity
 
@@ -130,7 +134,7 @@ format: (result) => {
 }
 ```
 
-A union nested *below* the root is fine — the walker does produce one sample per branch there. The constraint is the output root alone.
+A union nested *below* the root is fine — the walker samples every branch of it at least once. The constraint is the output root alone. Sibling fields share samples, so a `format()` that renders a field only when a sibling union takes one particular branch is not checked against every pairing.
 
 **Escape hatch:** if the output schema was over-typed for a genuinely dynamic upstream API (e.g., a third-party JSON blob whose shape you can't nail down), relax it:
 
@@ -172,7 +176,7 @@ Fires when an output field is nested deeper than the sentinel walker's depth lim
 
 **A hop is not a path segment.** The walker counts every descent, and a `union` / `discriminated_union` dispatch descends into each branch at `depth + 1` while keeping the parent's path unchanged. So a union nested in the output shape spends a level that the reported path never shows, and a warned path can read as exactly 8 hops rather than 9. Count the unions when you are working out which field to flatten.
 
-The bound exists because every array / union / record hop multiplies the variant set, and a self-referential schema would otherwise recurse forever. What changed is the reporting: an unevaluated subtree used to be indistinguishable from a field that resolved to nothing, so it read as a pass.
+The bound exists because a self-referential schema would otherwise recurse forever.
 
 **Fix:** flatten the output shape so the field sits within the limit, or verify by hand that `format()` renders it (and treat the warning as the standing reminder that the linter is not covering it).
 
@@ -241,9 +245,9 @@ The outer describe on the union carries the semantic load; the non-literal varia
 
 **Severity:** error
 
-Input/output schemas must use JSON-Schema-serializable Zod types only. The MCP SDK converts schemas to JSON Schema for `tools/list`; non-serializable types cause a hard runtime failure.
+Input/output schemas must use JSON-Schema-serializable Zod types only. The MCP SDK converts each schema to JSON Schema when it lists it — tool `input` and prompt `args` on the input side (`tools/list`, `prompts/list`), tool `output` on the output side — and non-serializable types cause a hard runtime failure. The rule converts each root the same way, with resource `params` on the input side and resource `output` on the output side.
 
-**Disallowed:** `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`.
+**Disallowed on every root:** `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`, and a standalone `z.transform()`. **Also disallowed on an output-side root:** a `.transform()`. On an input-side root a `.transform()` converts as its input type and a `.pipe()` as its left side, which is what the SDK lists.
 
 **Fix:** use structural equivalents. Most common swap:
 
@@ -326,7 +330,7 @@ Whether the discarded description or metadata should instead reach the wire is a
 
 ## Portability rules
 
-MCP pins JSON Schema 2020-12 as the default dialect (SEP-1613), but LLM vendors accept different *subsets*. A schema that passes `schema-serializable` can still hard-fail at OpenAI's tool validator or silently lose fields at Gemini's API surface. These rules walk the emitted JSON Schema for patterns that break cross-vendor.
+MCP pins JSON Schema 2020-12 as the default dialect (SEP-1613), but LLM vendors accept different *subsets*. A schema that passes `schema-serializable` can still hard-fail at OpenAI's tool validator or silently lose fields at Gemini's API surface. These rules walk the emitted JSON Schema for patterns that break cross-vendor. Each root is converted on the side the SDK lists it, as under [`schema-serializable`](#schema-serializable): an input-side root contributes a `.pipe()`'s left schema, an output-side root its right one, so a `format` on only one side of a pipe is reported only where that side lists.
 
 Three default-on, two opt-in. Promote opt-ins via `MCP_LINT_PORTABILITY=strict` (env) or `validateDefinitions({ portability: 'strict' })` when targeting multi-vendor deployments.
 
@@ -1056,11 +1060,14 @@ Matched by shape rather than an enumerated list, so a new cap noun is covered on
 
 Singularization covers only the bounded suffixes above (`ies` → `y`, `ses`/`xes`/`ches`/`shes`, trailing `s`); it is not a general English pluralizer.
 
-**Accepted false negative:** a domain cap naming neither an array nor a container — `max_studies` returning `documents` — goes silent. Nothing in the declaration separates it from a value bound, and the allowlist only suppresses, so it cannot bring the warning back. Declaring `truncated` / `totalCount` is the outcome the rule is chasing anyway.
+**Accepted false negative:** a domain cap naming neither an array nor a container — `max_studies` returning `documents` — goes silent. Nothing in the declaration separates it from a value bound, and the allowlist only suppresses, so it cannot bring the warning back. Declaring a disclosure (`truncated`, `totalCount`, or a continuation field) is the outcome the rule is chasing anyway.
 
 **Disclosure-present (rule silent) when** any of the following is true:
 - The declared `enrichment` shape has a `truncated` or `totalCount` key (`ctx.enrich.truncated()` and `ctx.enrich.total()` satisfy this).
 - The `output` schema has a depth-0 `truncated` or `totalCount` field.
+- The declared `enrichment` shape or the `output` root carries a continuation field (`nextCursor`, `nextOffset`, `nextPageToken`, or `hasMore`), compared after the same camelCase → snake_case normalization, so `next_cursor` and `has_more` count too. A bare `cursor` does not (an output can echo the cursor it was called with), and neither does a continuation nested below the root (`pagination.nextOffset`) or a total other than `totalCount` (`totalMatches`, `total_count`).
+
+Only key names are read, never their types.
 
 A silently capped list leaves the agent unaware that results were cut off — it may treat a partial set as complete. Use `ctx.enrich.truncated({ shown, cap })` for the one-liner:
 
@@ -1078,7 +1085,7 @@ if (items.length >= input.limit) {
 }
 ```
 
-Or use `ctx.enrich.total(n)` when the upstream total is known — that writes `totalCount`, which is also recognized as honest disclosure.
+Or use `ctx.enrich.total(n)` when the upstream total is known — that writes `totalCount`, which is also recognized as honest disclosure. A paginated tool can disclose with its continuation field instead, set while more results remain.
 
 **Threshold bound:** when the list is sorted by the cap key and the upstream total is unknowable (e.g. an API returning only the page), the smallest shown value upper-bounds all omitted items. Pass it as `ceiling`:
 
@@ -1113,6 +1120,39 @@ validateDefinitions({ tools, truncationAllowlist: false });
 **Env var:** `MCP_LINT_TRUNCATION_ALLOWLIST` — comma-separated tool names; the literal `false` disables.
 
 **Precedence:** an explicit `LintInput.truncationAllowlist` wins, then `devcheck.config.json`, then the env var. A config file that declares no `truncationAllowlist` passes nothing through, so the env var still applies — the var is the escape hatch for a project that declares nothing, not an override for one that does.
+
+---
+
+## Suggestion rules
+
+### next-tool-suggestions-shape
+
+**Severity:** warning
+
+Fires when a depth-0 `output` field or an `enrichment` key named `nextToolSuggestions` drifts from `nextToolSuggestionsSchema` — the canonical shape, exported from `@cyanheads/mcp-ts-core/tools` and the main entry: an always-present array of entries that are exactly `{ toolName, reason, args }`. Per-server spellings (`tool`, `rationale`, `suggestedArgs`, an extra `server` key) make every client that executes suggestions special-case the server. Drift is any of:
+
+| Part | Drift |
+|:--|:--|
+| The field | optional or nullable, or not an array |
+| Each entry | optional or nullable, or not an object |
+| Entry keys | anything but exactly `toolName`, `reason`, `args` — a missing key or an extra one |
+| `toolName`, `reason` | optional or nullable, or not string-typed — `z.string()`, a string `z.enum()`, a string `z.literal()`, and a template literal all count |
+| `args` | optional or nullable, or neither `z.object()` nor `z.record()` |
+
+One warning per declaration names every difference; the `output` field and the `enrichment` key are checked separately. Optionality is read the way the output parse reads it, so a `.default([])` field counts as present and a `.nullish()` one as optional. Not checked: a field of that name below the output root, and whether each emitted `toolName` is registered.
+
+**Fix:** declare the field with the schema instead of redeclaring it:
+
+```ts
+import { nextToolSuggestionsSchema } from '@cyanheads/mcp-ts-core/tools';
+
+output: z.object({
+  guidance: z.string().describe('Markdown playbook, tailored to current state.'),
+  nextToolSuggestions: nextToolSuggestionsSchema,
+}),
+```
+
+`nextToolSuggestionSchema` is one entry on its own. A tool whose suggestion arguments are known may type `args` as `z.object({ … })` in its own entry schema; the rule accepts it.
 
 ---
 

@@ -19,10 +19,7 @@ import type { ServerConfig } from '@/config/server-config.js';
 export type PathOp = 'read' | 'write';
 
 export type PathForbiddenSubreason =
-  | 'outside_read_paths'
-  | 'outside_write_paths'
-  | 'read_only_mode'
-  | 'denied_path';
+  'outside_read_paths' | 'outside_write_paths' | 'read_only_mode' | 'denied_path';
 
 /** Wire data shape thrown with `path_forbidden`. A `denied_path` denial carries no scope. */
 export type PathForbiddenData = {
