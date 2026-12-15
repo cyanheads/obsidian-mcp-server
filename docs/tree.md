@@ -1,6 +1,6 @@
 # obsidian-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 18:37:48
+Generated on: 2026-12-15 06:27:45
 
 ```text
 obsidian-mcp-server/
@@ -219,6 +219,7 @@ obsidian-mcp-server/
 │   │       └── three-word.json
 │   ├── integration/
 │   │   ├── delete-note-confirmation.test.ts
+│   │   ├── list-commands-entrypoint.test.ts
 │   │   ├── omnisearch-read-scope.test.ts
 │   │   ├── published-skills.test.ts
 │   │   └── usage-reporting.test.ts

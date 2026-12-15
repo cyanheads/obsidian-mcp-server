@@ -124,14 +124,14 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 ### `obsidian_manage_frontmatter` <sub>tool</sub>
 
 - `operation: "get" | "set" | "delete"` on one `key`; `set` requires a JSON-typed `value`
-- `get` returns `exists` and `value` (`null` when absent); `set` and `delete` return the full `frontmatter` after the change, and a `delete` against unparseable YAML fails with `frontmatter_invalid` without writing
+- `get` returns `exists` and `value` (`null` when absent); `set` and `delete` return the full `frontmatter` after the change, and a `set` or `delete` against unparseable YAML fails with `frontmatter_invalid` without writing
 
 ---
 
 ### `obsidian_manage_tags` <sub>tool</sub>
 
 - `operation: "add" | "remove" | "list"` with `tags`; `location: "frontmatter"` (default, the `tags:` array), `"inline"` (body `#tag`; `add` appends at end of file), or `"both"`
-- `add` / `remove` report `applied`, `skipped`, and the resulting `tags`; `list` returns `frontmatter`, `inline`, and `all`
+- `add` / `remove` report `applied`, `skipped`, and the resulting `tags`; `add` validates tags against Obsidian's tag grammar and rejects invalid tags (such as all-digit tokens or whitespace) with `invalid_tag` before writing, while `remove` stays lenient; `list` returns `frontmatter`, `inline`, and `all`
 - Inline detection follows Obsidian's tag grammar: code, wikilinks, images, link destinations, HTML, and math are skipped, and `%% … %%` comments are read
 
 ---
@@ -157,8 +157,8 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 
 ### `obsidian_list_commands` <sub>tool</sub>
 
-- Optional `nameRegex` (≤256 chars) matched against each command's display name
-- Returns `commands[]` of `id` and `name`, where `id` feeds `obsidian_execute_command`
+- Optional `nameRegex` (≤256 chars) matched against each command's display name; matching commands are sorted by `id` ascending and paged with `limit` (default 200, max 1,000, clamped with a notice by default) and `cursor`
+- Returns `commands[]` (`id` and `name`, where `id` feeds `obsidian_execute_command`), `totalCount`, `appliedFilters`, and `nextCursor`; when more commands follow the page, `enrichment` carries `truncated`, `shown`, and `cap`
 - Listed only when `OBSIDIAN_ENABLE_COMMANDS=true` and `OBSIDIAN_READ_ONLY` is off
 
 ---
@@ -258,7 +258,7 @@ Generate the key in Obsidian under **Settings → Community Plugins → Local RE
 | `OBSIDIAN_READ_ONLY` | Deny every write and disable the command-palette pair. | `false` |
 | `OBSIDIAN_DELETE_ELICITATION` | Ask the user to confirm each `obsidian_delete_note` call through an elicitation form before deleting. Needs a client that renders elicitation, and a stateful session over HTTP (not required when `OBSIDIAN_READ_ONLY=true` disables the tool). Off, the delete runs on the first call. | `false` |
 | `OBSIDIAN_OMNISEARCH_URL` | [Omnisearch](https://github.com/scambier/obsidian-omnisearch) HTTP server URL. Unset derives from the `OBSIDIAN_BASE_URL` host on port `51361`. Probed once at startup; the `omnisearch` search mode appears only if it answers. Under `OBSIDIAN_READ_PATHS` or `OBSIDIAN_DENY_PATHS` it is never probed or called and the mode is withheld (see [Path policy](#path-policy)). | derived |
-| `OBSIDIAN_CLAMP_LIMITS` | Clamp oversized `limit` values on `obsidian_search_notes`, `obsidian_list_notes`, and `obsidian_list_tags` to each tool's cap with a notice instead of failing validation. Set to `false` to restore strict schema maximum validation. | `true` |
+| `OBSIDIAN_CLAMP_LIMITS` | Clamp oversized `limit` values on `obsidian_search_notes`, `obsidian_list_notes`, `obsidian_list_tags`, and `obsidian_list_commands` to each tool's cap with a notice instead of failing validation. Set to `false` to restore strict schema maximum validation. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session mode: `stateful`, `stateless`, or `auto`. With `OBSIDIAN_DELETE_ELICITATION=true` and `OBSIDIAN_READ_ONLY` off, the server requires a stateful session, because the confirmation needs one on 2025-era clients, so `stateless` fails startup over HTTP. No effect on stdio. | `stateful` |

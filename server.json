@@ -89,7 +89,7 @@
         },
         {
           "name": "OBSIDIAN_CLAMP_LIMITS",
-          "description": "Clamp oversized limit values on obsidian_search_notes, obsidian_list_notes, and obsidian_list_tags to each tool's maximum with a notice instead of failing validation. Set to false to restore strict schema maximum validation.",
+          "description": "Clamp oversized limit values on obsidian_search_notes, obsidian_list_notes, obsidian_list_tags, and obsidian_list_commands to each tool's maximum with a notice instead of failing validation. Set to false to restore strict schema maximum validation.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -193,7 +193,7 @@
         },
         {
           "name": "OBSIDIAN_CLAMP_LIMITS",
-          "description": "Clamp oversized limit values on obsidian_search_notes, obsidian_list_notes, and obsidian_list_tags to each tool's maximum with a notice instead of failing validation. Set to false to restore strict schema maximum validation.",
+          "description": "Clamp oversized limit values on obsidian_search_notes, obsidian_list_notes, obsidian_list_tags, and obsidian_list_commands to each tool's maximum with a notice instead of failing validation. Set to false to restore strict schema maximum validation.",
           "format": "string",
           "isRequired": false,
           "default": "true"
