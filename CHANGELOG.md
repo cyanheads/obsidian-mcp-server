@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.10.1](changelog/3.10.x/3.10.1.md) — 2026-12-15
+
+Compact list_notes cursors, paginated obsidian_list_commands, pre-read write gating, 40005 frontmatter error classification, and tag, block-read, and filter fixes.
+
 ## [3.10.0](changelog/3.10.x/3.10.0.md) — 2026-12-13 · ⚠️ Breaking
 
 Caller-sized pagination and cursors for list and search tools, repeated-ancestor heading write fixes, aligned bare-heading reads, compact frontmatter edits, and opt-in usage reports.
