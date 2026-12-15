@@ -2165,7 +2165,8 @@ export class ObsidianService {
             },
             timed,
           ),
-        (expiry) => this.#timeoutError(boundMs < timeoutMs ? 'call' : 'request', expiry),
+        (expiry) =>
+          this.#timeoutError(boundMs < timeoutMs ? 'call' : 'request', expiry, { timeoutMs }),
       );
       if (res.status === 404 && init.missingOk) return res;
       if (!res.ok) {
@@ -2215,7 +2216,11 @@ export class ObsidianService {
       const last = err.cause;
       if (last instanceof McpError && last.data?.reason !== 'obsidian_timeout') throw last;
       const attempts = err.data.retryAttempts;
-      throw this.#timeoutError('call', err, typeof attempts === 'number' ? attempts : undefined);
+      throw this.#timeoutError(
+        'call',
+        err,
+        typeof attempts === 'number' ? { retryAttempts: attempts } : undefined,
+      );
     }
   }
 
@@ -2250,16 +2255,21 @@ export class ObsidianService {
    * tool and the resources that declare no `errors[]`, and its fix is the
    * operator's. The timer's reason and the retry expiry ride as `cause`.
    */
-  #timeoutError(bound: 'call' | 'request', cause?: unknown, retryAttempts?: number): McpError {
+  #timeoutError(
+    bound: 'call' | 'request',
+    cause?: unknown,
+    opts?: { retryAttempts?: number; timeoutMs?: number },
+  ): McpError {
+    const requestMs = opts?.timeoutMs ?? this.#config.requestTimeoutMs;
     const message =
       bound === 'request'
-        ? `The Obsidian Local REST API did not respond within ${this.#config.requestTimeoutMs / 1000} s.`
+        ? `The Obsidian Local REST API did not respond within ${requestMs / 1000} s.`
         : `This call's requests to the Obsidian Local REST API did not finish within its ${this.callBudgetMs / 1000} s budget.`;
     return timeout(
       message,
       {
         reason: 'obsidian_timeout',
-        ...(retryAttempts !== undefined ? { retryAttempts } : {}),
+        ...(opts?.retryAttempts !== undefined ? { retryAttempts: opts.retryAttempts } : {}),
         recovery: { hint: TIMEOUT_HINT },
       },
       cause === undefined ? undefined : { cause },

@@ -25,6 +25,7 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
 import { obsidianStatus } from '@/mcp-server/resources/definitions/obsidian-status.resource.js';
+import { obsidianGetNote } from '@/mcp-server/tools/definitions/obsidian-get-note.tool.js';
 import { obsidianListTags } from '@/mcp-server/tools/definitions/obsidian-list-tags.tool.js';
 import {
   type ObsidianFetch,
@@ -696,5 +697,88 @@ describe('obsidian_timeout on the client surfaces', () => {
     const err = await failure(call);
     expect(err.code).toBe(JsonRpcErrorCode.Timeout);
     expect(err.data).toMatchObject({ reason: 'obsidian_timeout', recovery: { hint: HINT } });
+  });
+});
+
+describe('per-call retry and timeoutMs overrides on listFiles', () => {
+  it('fails after one attempt at the per-call timeoutMs and reports that duration', async () => {
+    const { calls, fetchImpl } = routedFetch(() => NEVER);
+    const svc = serviceOver(fetchImpl, { requestTimeoutMs: 30_000 });
+    const call = tracked(
+      svc.listFiles(createMockContext(), '', { retry: false, timeoutMs: 2_000 }),
+    );
+
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(call.settled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(call.settled()).toBe(true);
+
+    const err = await failure(call);
+    expect(err.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(err.message).toBe('The Obsidian Local REST API did not respond within 2 s.');
+    expect(err.data).toEqual({
+      reason: 'obsidian_timeout',
+      recovery: { hint: HINT },
+    });
+    expect(calls).toEqual([{ method: 'GET', path: '/vault/' }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('caps a per-call timeoutMs at OBSIDIAN_REQUEST_TIMEOUT_MS when the config timeout is shorter', async () => {
+    const { calls, fetchImpl } = routedFetch(() => NEVER);
+    const svc = serviceOver(fetchImpl, { requestTimeoutMs: 1_000 });
+    const call = tracked(
+      svc.listFiles(createMockContext(), '', { retry: false, timeoutMs: 2_000 }),
+    );
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(call.settled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(call.settled()).toBe(true);
+
+    const err = await failure(call);
+    expect(err.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(err.message).toBe('The Obsidian Local REST API did not respond within 1 s.');
+    expect(calls).toEqual([{ method: 'GET', path: '/vault/' }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('obsidian_get_note returns 200 non-markdown content after the 2 s best-effort listing cap without retrying', async () => {
+    const { calls, fetchImpl } = routedFetch((_method, path) =>
+      path === '/vault/data.json'
+        ? async () =>
+            mockResponse('{"ok":true}\n', {
+              status: 200,
+              headers: {
+                'content-type': 'text/markdown',
+                'content-disposition': 'attachment; filename="data.json"',
+              },
+            })
+        : NEVER,
+    );
+    setObsidianService(serviceOver(fetchImpl, { requestTimeoutMs: 30_000 }));
+
+    const call = tracked(
+      runToolContract(obsidianGetNote, {
+        format: 'content',
+        target: { type: 'path', path: 'data.json' },
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(call.settled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(call.settled()).toBe(true);
+
+    const res = await call.done;
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toEqual({
+      result: { format: 'content', path: 'data.json', content: '{"ok":true}\n' },
+    });
+    expect(calls).toEqual([
+      { method: 'GET', path: '/vault/data.json' },
+      { method: 'GET', path: '/vault/' },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
