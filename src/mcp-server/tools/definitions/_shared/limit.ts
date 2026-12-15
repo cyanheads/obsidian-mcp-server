@@ -1,7 +1,8 @@
 /**
  * @fileoverview Shared `limit` schema builder, over-cap clamping, notice
  * composition, and cursor-rejection helper for paged list/search tools
- * (`obsidian_search_notes`, `obsidian_list_notes`, `obsidian_list_tags`).
+ * (`obsidian_search_notes`, `obsidian_list_notes`, `obsidian_list_tags`,
+ * `obsidian_list_commands`).
  * @module mcp-server/tools/definitions/_shared/limit
  */
 

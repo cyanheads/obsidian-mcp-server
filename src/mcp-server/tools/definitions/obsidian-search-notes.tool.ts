@@ -120,7 +120,7 @@ const StructuredHitSchema = z
     filename: z.string().describe('Vault-relative path of the matching note.'),
     result: z.unknown().describe('The query result for this file — shape determined by the query.'),
   })
-  .describe('A file with a structured (Dataview/JSONLogic) result value.');
+  .describe('A file with a structured (JSONLogic) result value.');
 
 const OmnisearchHitSchema = z
   .object({
@@ -355,7 +355,7 @@ export function buildSearchNotesTool({
       code: JsonRpcErrorCode.ValidationError,
       when: "The matches would make a response longer than one can be, so the whole text search failed: the Local REST API runs out of string capacity serializing them, or, under OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS, the readable notes' matches alone would pass the same ceiling. Each match costs its context window plus about 150 characters of offsets and framing.",
       recovery:
-        'Narrow the query so fewer notes match, and drop very common tokens: every occurrence of each token in a matching note is a match costing about 150 characters beside its window, so a token like `the` can fail even at `contextLength` 0. Lowering `contextLength` helps only while the windows, about twice `contextLength` each, dominate that cost.',
+        'Narrow the query so fewer notes match, and drop very common tokens: every occurrence of each token in a matching note is a match costing about 150 characters beside its window, so a token like `the` can fail even at `contextLength` 1. Lowering `contextLength` helps only while the windows, about twice `contextLength` each, dominate that cost.',
     },
     {
       reason: 'logic_required',
@@ -430,7 +430,9 @@ export function buildSearchNotesTool({
       notice: z
         .string()
         .optional()
-        .describe('Guidance when the search returned no hits or when `limit` was clamped.'),
+        .describe(
+          'Guidance when the search returned no hits, when `cursor` is past the last hit, or when `limit` was clamped.',
+        ),
     },
     auth: ['tool:obsidian_search_notes:read'],
     errors,
@@ -493,11 +495,12 @@ export function buildSearchNotesTool({
         );
         const allowed = policy.filterReadable(searched.hits);
         const page = sliceSearchPage(allowed, offset, limit, searched.walk);
-        const emptyNotice =
-          page.hits.length === 0
-            ? `No matches for ${inlineCode(query)}${prefix ? ` under prefix ${inlineCode(prefix)}` : ''}. Try broader terms, a different mode, or check that the path/filter is correct.`
-            : undefined;
-        const notice = composeNotices(clampNotice, emptyNotice);
+        const pageNotice = searchPageNotice(
+          page.totalCount,
+          offset,
+          `No matches for ${inlineCode(query)}${prefix ? ` under prefix ${inlineCode(prefix)}` : ''}. Try broader terms, a different mode, or check that the path/filter is correct.`,
+        );
+        const notice = composeNotices(clampNotice, pageNotice);
         if (notice) ctx.enrich.notice(notice);
         return { result: { mode: 'text' as const, ...page } };
       }
@@ -507,11 +510,12 @@ export function buildSearchNotesTool({
         const searched = await svc.pageJsonLogic(ctx, logic, cursorState?.walk, pageEnd);
         const allowed = policy.filterReadable(searched.hits);
         const page = sliceSearchPage(allowed, offset, limit, searched.walk);
-        const emptyNotice =
-          page.hits.length === 0
-            ? 'No matches for the JSONLogic predicate. Verify the logic tree and field references.'
-            : undefined;
-        const notice = composeNotices(clampNotice, emptyNotice);
+        const pageNotice = searchPageNotice(
+          page.totalCount,
+          offset,
+          'No matches for the JSONLogic predicate. Verify the logic tree and field references.',
+        );
+        const notice = composeNotices(clampNotice, pageNotice);
         if (notice) ctx.enrich.notice(notice);
         return { result: { mode: 'jsonlogic' as const, ...page } };
       }
@@ -523,11 +527,12 @@ export function buildSearchNotesTool({
       const truncatedReason = omnisearchTruncation(query, raw.length);
       const allowed = policy.filterReadable(raw);
       const page = sliceSearchPage(allowed, offset, limit);
-      const emptyNotice =
-        page.hits.length === 0
-          ? `No Omnisearch matches for ${inlineCode(query)}. Try broader terms, fewer exclusions, or switch to text mode.`
-          : undefined;
-      const notice = composeNotices(clampNotice, emptyNotice);
+      const pageNotice = searchPageNotice(
+        page.totalCount,
+        offset,
+        `No Omnisearch matches for ${inlineCode(query)}. Try broader terms, fewer exclusions, or switch to text mode.`,
+      );
+      const notice = composeNotices(clampNotice, pageNotice);
       if (notice) ctx.enrich.notice(notice);
       return {
         result: {
@@ -613,14 +618,14 @@ interface SearchCursorState {
 /**
  * Decode and validate an `obsidian_search_notes` cursor before any upstream
  * request. Rejects malformed cursors, cross-tool cursors (carrying a `tool`
- * discriminator from `list_notes`/`list_tags`), and non-string `walk` ids as
- * `InvalidParams` (`reason: 'invalid_cursor'`).
+ * discriminator from `list_notes`/`list_tags`/`list_commands`), and non-string
+ * `walk` ids as `InvalidParams` (`reason: 'invalid_cursor'`).
  */
 function decodeSearchCursor(
   cursor: string | undefined,
   ctx: Context,
 ): SearchCursorState | undefined {
-  if (cursor === undefined) return undefined;
+  if (cursor === undefined || cursor === '') return undefined;
   const decoded = decodeCursor(cursor, ctx);
   if (decoded.tool !== undefined) {
     throw invalidCursorError(cursor, 'cursor belongs to a different tool.');
@@ -662,6 +667,23 @@ function sliceSearchPage<T>(
     limit,
     ...(nextCursor !== undefined ? { nextCursor } : {}),
   };
+}
+
+/**
+ * Notice for an empty or past-end search page: distinguishes zero total
+ * matches (the mode's empty-result guidance) from an offset at or past the
+ * last hit (`totalCount > 0 && offset >= totalCount`).
+ */
+function searchPageNotice(
+  totalCount: number,
+  offset: number,
+  emptyMessage: string,
+): string | undefined {
+  if (totalCount === 0) return emptyMessage;
+  if (offset >= totalCount) {
+    return `No hits on this page (offset ${offset} is at or past the ${totalCount} matching ${totalCount === 1 ? 'hit' : 'hits'}). Omit \`cursor\` to start from the first page.`;
+  }
+  return undefined;
 }
 
 /**

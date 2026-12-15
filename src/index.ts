@@ -16,6 +16,7 @@ import { allPromptDefinitions } from '@/mcp-server/prompts/definitions/index.js'
 import { allResourceDefinitions } from '@/mcp-server/resources/definitions/index.js';
 import {
   buildDeleteNoteTool,
+  buildListCommandsTool,
   buildListNotesTool,
   buildListTagsTool,
   buildSearchNotesTool,
@@ -70,10 +71,15 @@ const writeTools = config.readOnly
     )
   : writeToolSet;
 
+const commandToolSet = [
+  buildListCommandsTool({ clampLimits: config.clampLimits }),
+  ...commandToolDefinitions,
+];
+
 const commandTools =
   config.enableCommands && !config.readOnly
-    ? commandToolDefinitions
-    : commandToolDefinitions.map((def) =>
+    ? commandToolSet
+    : commandToolSet.map((def) =>
         disabledTool(def, {
           reason: config.readOnly
             ? 'Disabled by OBSIDIAN_READ_ONLY=true (commands can mutate).'

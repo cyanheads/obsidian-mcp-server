@@ -123,8 +123,13 @@ describe('path_is_directory reaches every tool that declares it', () => {
   });
 });
 
+const TRAVERSAL_MATRIX: Cell[] = [
+  ...MATRIX,
+  { tool: obsidianListNotes, input: (p) => ({ path: p }) },
+];
+
 describe('path_traversal reaches every tool that declares it', () => {
-  it.each(MATRIX.map((c) => [c.tool.name, c] as const))('%s', async (_name, cell) => {
+  it.each(TRAVERSAL_MATRIX.map((c) => [c.tool.name, c] as const))('%s', async (_name, cell) => {
     const requests = installFolderUpstream();
 
     expect(await contractErrorOf(cell.tool, cell.input(TRAVERSAL))).toMatchObject({
@@ -307,7 +312,7 @@ describe('path_forbidden on a readable target outside OBSIDIAN_WRITE_PATHS names
       message: `Target '${label}' resolves to a note that is not writable: outside OBSIDIAN_WRITE_PATHS.`,
       data: { path: label, op: 'write', subreason: 'outside_write_paths' },
       hidden: 'Notes/a.md',
-      methods: ['GET', 'HEAD'],
+      methods: ['GET'],
       requests,
     });
   });
@@ -378,5 +383,267 @@ describe('path_forbidden on a target resolving into OBSIDIAN_DENY_PATHS names th
       expect(text).not.toContain(hidden);
     }
     expect(requests.filter((r) => !r.startsWith('GET '))).toEqual([]);
+  });
+});
+
+describe('write-scope gating before pre-reads on readable-only paths (#194)', () => {
+  const SCOPE: Partial<ServerConfig> = {
+    readPaths: ['readme.md', 'obsidian', 'readonly'],
+    writePaths: ['obsidian'],
+  };
+
+  /**
+   * Stub vault where `README.md` exists (with a tag + frontmatter) and
+   * `ReadOnly/Missing.md` does not exist. `active` and `periodic` targets
+   * resolve to `README.md`.
+   */
+  function installReadableOnlyVault(): string[] {
+    const requests: string[] = [];
+    const body = '---\nstatus: draft\ntags:\n  - existing\n---\nbody text\n';
+    const fetchImpl: ObsidianFetch = async (url, init) => {
+      const path = decodeURIComponent(new URL(url).pathname);
+      const method = (init.method ?? 'GET').toUpperCase();
+      requests.push(`${method} ${path}`);
+      if (path === '/') {
+        return mockResponse(
+          JSON.stringify({
+            status: 'OK',
+            service: 'x',
+            versions: { obsidian: '1', self: '5.0.3' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (path === '/vault/ReadOnly/Missing.md') {
+        return mockResponse(JSON.stringify({ message: 'Not Found', errorCode: 40400 }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (path === '/vault/') {
+        return mockResponse(JSON.stringify({ files: ['README.md', 'Obsidian/', 'ReadOnly/'] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'HEAD') {
+        return mockResponse('', {
+          status: 200,
+          headers: {
+            'content-type': 'text/markdown',
+            'content-disposition': 'attachment',
+            'content-length': String(body.length),
+          },
+        });
+      }
+      if (method !== 'GET') return mockResponse('', { status: 200 });
+      return mockResponse(
+        JSON.stringify({
+          path: 'README.md',
+          content: body,
+          frontmatter: { status: 'draft', tags: ['existing'] },
+          tags: ['existing'],
+          stat: { ctime: 0, mtime: 0, size: body.length },
+        }),
+        {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'content-disposition': 'attachment; filename="README.md"',
+          },
+        },
+      );
+    };
+    setObsidianService(new ObsidianService(makeTestConfig(SCOPE), fetchImpl));
+    return requests;
+  }
+
+  const READABLE_ONLY_PATH_CASES: Array<
+    [string, AnyToolDefinition, Record<string, unknown>, string]
+  > = [
+    [
+      'write_note (overwrite: false, existing)',
+      obsidianWriteNote,
+      { target: { type: 'path', path: 'README.md' }, content: 'x', overwrite: false },
+      'README.md',
+    ],
+    [
+      'write_note (overwrite: true, existing)',
+      obsidianWriteNote,
+      { target: { type: 'path', path: 'README.md' }, content: 'x', overwrite: true },
+      'README.md',
+    ],
+    [
+      'write_note (section, missing)',
+      obsidianWriteNote,
+      {
+        target: { type: 'path', path: 'ReadOnly/Missing.md' },
+        section: { type: 'heading', target: 'Intro' },
+        content: 'x',
+      },
+      'ReadOnly/Missing.md',
+    ],
+    [
+      'append_to_note (whole-file, existing)',
+      obsidianAppendToNote,
+      { target: { type: 'path', path: 'README.md' }, content: 'x' },
+      'README.md',
+    ],
+    [
+      'append_to_note (section, missing)',
+      obsidianAppendToNote,
+      {
+        target: { type: 'path', path: 'ReadOnly/Missing.md' },
+        section: { type: 'heading', target: 'Intro' },
+        content: 'x',
+      },
+      'ReadOnly/Missing.md',
+    ],
+    [
+      'patch_note (missing)',
+      obsidianPatchNote,
+      {
+        target: { type: 'path', path: 'ReadOnly/Missing.md' },
+        section: { type: 'heading', target: 'Intro' },
+        operation: 'append',
+        content: 'x',
+      },
+      'ReadOnly/Missing.md',
+    ],
+    [
+      'replace_in_note (0 matches / no-op)',
+      obsidianReplaceInNote,
+      {
+        target: { type: 'path', path: 'README.md' },
+        replacements: [{ search: 'absent-needle', replace: 'x' }],
+      },
+      'README.md',
+    ],
+    [
+      'manage_frontmatter set (missing)',
+      obsidianManageFrontmatter,
+      {
+        target: { type: 'path', path: 'ReadOnly/Missing.md' },
+        operation: 'set',
+        key: 'status',
+        value: 'done',
+      },
+      'ReadOnly/Missing.md',
+    ],
+    [
+      'manage_frontmatter delete (absent key / no-op)',
+      obsidianManageFrontmatter,
+      { target: { type: 'path', path: 'README.md' }, operation: 'delete', key: 'absent' },
+      'README.md',
+    ],
+    [
+      'manage_tags add (already present / no-op)',
+      obsidianManageTags,
+      { target: { type: 'path', path: 'README.md' }, operation: 'add', tags: ['existing'] },
+      'README.md',
+    ],
+    [
+      'manage_tags remove (absent tag / no-op)',
+      obsidianManageTags,
+      { target: { type: 'path', path: 'README.md' }, operation: 'remove', tags: ['absent'] },
+      'README.md',
+    ],
+  ];
+
+  it.each(READABLE_ONLY_PATH_CASES)(
+    'path target: %s fails path_forbidden with 0 upstream requests',
+    async (_label, tool, input, path) => {
+      const requests = installReadableOnlyVault();
+      const { error, text } = await denialOf(tool, input);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.Forbidden,
+        data: {
+          reason: 'path_forbidden',
+          path,
+          op: 'write',
+          subreason: 'outside_write_paths',
+          activeScope: ['obsidian'],
+        },
+      });
+      expect(text).toContain('outside OBSIDIAN_WRITE_PATHS');
+      expect(requests).toEqual([]);
+    },
+  );
+
+  const NOOP_TARGET_CELLS: TargetCell[] = [
+    ['write_note (overwrite: false)', obsidianWriteNote, { content: 'x', overwrite: false }],
+    [
+      'replace_in_note (0 matches)',
+      obsidianReplaceInNote,
+      { replacements: [{ search: 'absent-needle', replace: 'x' }] },
+    ],
+    [
+      'manage_frontmatter delete (absent key)',
+      obsidianManageFrontmatter,
+      { operation: 'delete', key: 'absent' },
+    ],
+    [
+      'manage_tags add (existing tag)',
+      obsidianManageTags,
+      { operation: 'add', tags: ['existing'] },
+    ],
+    [
+      'manage_tags remove (absent tag)',
+      obsidianManageTags,
+      { operation: 'remove', tags: ['absent'] },
+    ],
+  ];
+
+  it.each(onEveryTarget(NOOP_TARGET_CELLS))(
+    'non-path target: %s fails path_forbidden naming resolvedFrom with exactly 1 GET',
+    async (_name, tool, input, label) => {
+      const requests = installReadableOnlyVault();
+      const { error, text } = await denialOf(tool, input);
+      const expectedMessage = `Target '${label}' resolves to a note that is not writable: outside OBSIDIAN_WRITE_PATHS.`;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.Forbidden,
+        message: expectedMessage,
+        data: {
+          reason: 'path_forbidden',
+          path: label,
+          op: 'write',
+          subreason: 'outside_write_paths',
+          activeScope: ['obsidian'],
+        },
+      });
+      expect(text).toContain(expectedMessage);
+      expect(JSON.stringify(error)).not.toContain('README.md');
+      expect(text).not.toContain('README.md');
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatch(/^GET \/(?:active|periodic)\//);
+    },
+  );
+
+  it('keeps read operations read-gated only on readable-only paths', async () => {
+    installReadableOnlyVault();
+
+    const fmGet = await runToolContract(obsidianManageFrontmatter, {
+      target: { type: 'path', path: 'README.md' },
+      operation: 'get',
+      key: 'status',
+    });
+    expect(fmGet.isError).toBeFalsy();
+
+    const tagsList = await runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'README.md' },
+      operation: 'list',
+    });
+    expect(tagsList.isError).toBeFalsy();
+
+    const getNote = await runToolContract(obsidianGetNote, {
+      target: { type: 'path', path: 'README.md' },
+      format: 'content',
+    });
+    expect(getNote.isError).toBeFalsy();
+
+    const openUi = await runToolContract(obsidianOpenInUi, {
+      path: 'README.md',
+    });
+    expect(openUi.isError).toBeFalsy();
   });
 });

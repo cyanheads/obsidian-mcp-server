@@ -9,8 +9,9 @@
  * `omnisearchAvailability` and its `limit` schema follows `OBSIDIAN_CLAMP_LIMITS`,
  * which the entry point decides at startup: the `omnisearch` mode is withheld
  * under a read scope and otherwise offered only when the startup probe reaches
- * the plugin. `obsidian_list_notes` and `obsidian_list_tags` are likewise
- * exposed as factories (`buildListNotesTool`, `buildListTagsTool`) for
+ * the plugin. `obsidian_list_notes`, `obsidian_list_tags`, and
+ * `obsidian_list_commands` are likewise exposed as factories
+ * (`buildListNotesTool`, `buildListTagsTool`, `buildListCommandsTool`) for
  * `OBSIDIAN_CLAMP_LIMITS`.
  * `obsidian_delete_note` is exposed as a factory (`buildDeleteNoteTool`)
  * because its description and confirmation round follow
@@ -21,7 +22,6 @@
 import { obsidianAppendToNote } from './obsidian-append-to-note.tool.js';
 import { obsidianExecuteCommand } from './obsidian-execute-command.tool.js';
 import { obsidianGetNote } from './obsidian-get-note.tool.js';
-import { obsidianListCommands } from './obsidian-list-commands.tool.js';
 import { obsidianManageFrontmatter } from './obsidian-manage-frontmatter.tool.js';
 import { obsidianManageTags } from './obsidian-manage-tags.tool.js';
 import { obsidianOpenInUi } from './obsidian-open-in-ui.tool.js';
@@ -30,6 +30,7 @@ import { obsidianReplaceInNote } from './obsidian-replace-in-note.tool.js';
 import { obsidianWriteNote } from './obsidian-write-note.tool.js';
 
 export { buildDeleteNoteTool } from './obsidian-delete-note.tool.js';
+export { buildListCommandsTool } from './obsidian-list-commands.tool.js';
 export { buildListNotesTool } from './obsidian-list-notes.tool.js';
 export { buildListTagsTool } from './obsidian-list-tags.tool.js';
 export {
@@ -68,5 +69,10 @@ export const writeToolDefinitions = [
   obsidianManageTags,
 ];
 
-/** Command-palette tools — opt-in via `OBSIDIAN_ENABLE_COMMANDS=true`; suppressed by `OBSIDIAN_READ_ONLY=true`. */
-export const commandToolDefinitions = [obsidianListCommands, obsidianExecuteCommand];
+/**
+ * Command-palette tools that don't depend on config factories — opt-in via
+ * `OBSIDIAN_ENABLE_COMMANDS=true`; suppressed by `OBSIDIAN_READ_ONLY=true`.
+ * `obsidian_list_commands` joins this set in the entry point, built via
+ * `buildListCommandsTool`.
+ */
+export const commandToolDefinitions = [obsidianExecuteCommand];

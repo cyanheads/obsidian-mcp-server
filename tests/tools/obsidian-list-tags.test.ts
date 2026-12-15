@@ -708,4 +708,36 @@ describe('obsidian_list_tags / #180 paging and clamping', () => {
     expect(ok.isError).toBeFalsy();
     expect(requests).toBe(1);
   });
+
+  it('treats exact cursor: "" as unset (matching omitted cursor) while rejecting whitespace-only cursor with 0 upstream requests', async () => {
+    let requests = 0;
+    setObsidianService(
+      new ObsidianService(makeTestConfig(), async () => {
+        requests++;
+        return mockResponse(
+          JSON.stringify({
+            tags: [
+              { name: 'alpha', count: 5 },
+              { name: 'beta', count: 3 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+
+    const omitted = await runToolContract(obsidianListTags, { limit: 1 });
+    const empty = await runToolContract(obsidianListTags, { limit: 1, cursor: '' });
+    expect(empty.isError).toBeFalsy();
+    expect(empty.structuredContent).toEqual(omitted.structuredContent);
+    expect(empty.content).toEqual(omitted.content);
+    expect(requests).toBe(2);
+
+    const wsErr = await contractErrorOf(obsidianListTags, { cursor: '   ' });
+    expect(wsErr).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_cursor' },
+    });
+    expect(requests).toBe(2);
+  });
 });

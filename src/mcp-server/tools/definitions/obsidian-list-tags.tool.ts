@@ -111,7 +111,7 @@ export function buildListTagsTool({ clampLimits = true }: { clampLimits?: boolea
         .string()
         .optional()
         .describe(
-          'Guidance when no tags matched the applied filters, when the vault has no tags, when `limit` was clamped, or — since `ctx.enrich.truncated` routes its guidance here — when more tags remain past this page.',
+          'Guidance when no tags matched the applied filters, when the vault has no tags, when `limit` was clamped, or when more tags remain past this page.',
         ),
       truncated: z
         .boolean()
@@ -298,7 +298,7 @@ function decodeListTagsCursor(
   expected: { minCount: number | undefined; nameRegex: string | undefined },
   ctx: Context,
 ): ListTagsCursorState | undefined {
-  if (cursor === undefined) return undefined;
+  if (cursor === undefined || cursor === '') return undefined;
   const decoded = decodeCursor(cursor, ctx);
   if (decoded.tool !== 'list_tags') {
     throw invalidCursorError(cursor, 'cursor belongs to a different tool.');

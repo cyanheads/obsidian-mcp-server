@@ -642,41 +642,41 @@ describe('obsidian_list_notes / OBSIDIAN_READ_PATHS scope', () => {
   });
 });
 
+function installVault(
+  vault: Record<string, string[]>,
+  config: Partial<ServerConfig> = {},
+  onFetch?: (dir: string, init: Parameters<ObsidianFetch>[1]) => Promise<void> | void,
+) {
+  const listed: string[] = [];
+  const fetchImpl: ObsidianFetch = async (url, init) => {
+    const dir = decodeURIComponent(new URL(url).pathname)
+      .replace(/^\/vault\/?/, '')
+      .replace(/\/$/, '');
+    listed.push(dir);
+    if (onFetch) await onFetch(dir, init);
+    const files = vault[dir];
+    if (!files) {
+      return mockResponse(JSON.stringify({ message: 'Not Found', errorCode: 40400 }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return mockResponse(JSON.stringify({ files }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const service = new ObsidianService(makeTestConfig(config), fetchImpl);
+  setObsidianService(service);
+  return { listed, service };
+}
+
 describe('obsidian_list_notes / #180 paging, cursors, clamping, and call-budget early stop', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     setObsidianService(undefined);
   });
-
-  function installVault(
-    vault: Record<string, string[]>,
-    config: Partial<ServerConfig> = {},
-    onFetch?: (dir: string, init: Parameters<ObsidianFetch>[1]) => Promise<void> | void,
-  ) {
-    const listed: string[] = [];
-    const fetchImpl: ObsidianFetch = async (url, init) => {
-      const dir = decodeURIComponent(new URL(url).pathname)
-        .replace(/^\/vault\/?/, '')
-        .replace(/\/$/, '');
-      listed.push(dir);
-      if (onFetch) await onFetch(dir, init);
-      const files = vault[dir];
-      if (!files) {
-        return mockResponse(JSON.stringify({ message: 'Not Found', errorCode: 40400 }), {
-          status: 404,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      return mockResponse(JSON.stringify({ files }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    };
-    const service = new ObsidianService(makeTestConfig(config), fetchImpl);
-    setObsidianService(service);
-    return { listed, service };
-  }
 
   it('pages across multi-level nested directories without duplicates, skips, or speculative fetches, and renders continuation headers', async () => {
     const vault = {
@@ -1211,4 +1211,586 @@ describe('obsidian_list_notes / #180 paging, cursors, clamping, and call-budget 
       data: { reason: 'invalid_cursor' },
     });
   });
+
+  it('treats exact cursor: "" as unset (matching omitted cursor) while rejecting whitespace-only cursor with 0 upstream requests', async () => {
+    const { listed } = installVault({ '': ['a.md', 'b.md'] });
+
+    const omitted = await runToolContract(obsidianListNotes, { depth: 1, limit: 1 });
+    const empty = await runToolContract(obsidianListNotes, { depth: 1, limit: 1, cursor: '' });
+    expect(empty.isError).toBeFalsy();
+    const omittedStruct = omitted.structuredContent as Record<string, unknown> & {
+      nextCursor: string;
+    };
+    const emptyStruct = empty.structuredContent as Record<string, unknown> & {
+      nextCursor: string;
+    };
+    expect({ ...emptyStruct, nextCursor: '<cursor>' }).toEqual({
+      ...omittedStruct,
+      nextCursor: '<cursor>',
+    });
+    const decodedOmitted = decodeCursor(omittedStruct.nextCursor, createMockContext()) as Record<
+      string,
+      unknown
+    >;
+    const decodedEmpty = decodeCursor(emptyStruct.nextCursor, createMockContext()) as Record<
+      string,
+      unknown
+    >;
+    expect({ ...decodedEmpty, walk: '<walk>' }).toEqual({ ...decodedOmitted, walk: '<walk>' });
+    expect(decodedEmpty.walk).toEqual(expect.any(String));
+    expect(decodedEmpty.walk).not.toBe(decodedOmitted.walk);
+    const omittedText = (omitted.content[0] as { text: string }).text.replaceAll(
+      omittedStruct.nextCursor,
+      '<cursor>',
+    );
+    const emptyText = (empty.content[0] as { text: string }).text.replaceAll(
+      emptyStruct.nextCursor,
+      '<cursor>',
+    );
+    expect(emptyText).toBe(omittedText);
+    const fetchedAfterEmpty = listed.length;
+
+    const wsErr = await contractErrorOf(obsidianListNotes, { depth: 1, cursor: '   ' });
+    expect(wsErr).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_cursor' },
+    });
+    expect(listed.length).toBe(fetchedAfterEmpty);
+  });
+});
+
+describe('obsidian_list_notes / #187 compact cursors, walk cache, and backslash round-trip', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    setObsidianService(undefined);
+  });
+
+  it('keeps page-1 nextCursor under 1 KB on a 20,000-entry flat folder and resumes on cache hit with 0 extra listFiles calls', async () => {
+    const huge = Array.from(
+      { length: 20_000 },
+      (_, i) => `2026-12-15-project-meeting-notes-entry-${String(i).padStart(5, '0')}.md`,
+    );
+    const { listed } = installVault({ '': huge });
+
+    const p1 = await runToolContract(obsidianListNotes, { depth: 1, limit: 200 });
+    expect(p1.isError).toBeFalsy();
+    const s1 = p1.structuredContent as {
+      entries: Array<{ path: string }>;
+      nextCursor?: string;
+    };
+    expect(s1.entries).toHaveLength(200);
+    expect(s1.nextCursor).toEqual(expect.any(String));
+    expect(s1.nextCursor!.length).toBeLessThan(1024);
+
+    const decoded = decodeCursor(s1.nextCursor!, createMockContext());
+    expect(decoded.walk).toEqual(expect.any(String));
+    expect(decoded.frames).toEqual([{ d: '', dp: 1, i: 200, after: huge[199] }]);
+    expect(listed).toEqual(['']);
+
+    // Page 2 resumes from walk cache with 0 additional listFiles calls.
+    const p2 = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 200,
+      cursor: s1.nextCursor,
+    });
+    expect(p2.isError).toBeFalsy();
+    const s2 = p2.structuredContent as {
+      entries: Array<{ path: string }>;
+      nextCursor?: string;
+    };
+    expect(listed).toEqual(['']);
+    expect(s2.entries.map((e) => e.path)).toEqual(huge.slice(200, 400));
+    expect(s2.nextCursor!.length).toBeLessThan(1024);
+  });
+
+  it('evicts the walk cache entry upon walk completion and falls back cleanly on cache miss (TTL expiry, restart, unknown walk id, and mutations)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse('2026-12-15T00:00:00Z'));
+
+    const vault: Record<string, string[]> = {
+      '': ['a.md', 'b.md', 'c.md', 'd.md', 'e.md'],
+    };
+    const { listed } = installVault(vault);
+
+    // Page 1 caches the walk; page 2 hits cache with 0 extra fetches; page 3 finishes and deletes the walk.
+    const p1 = await runToolContract(obsidianListNotes, { depth: 1, limit: 2 });
+    const c1 = (p1.structuredContent as { nextCursor: string }).nextCursor;
+    expect(listed).toEqual(['']);
+
+    const p2 = await runToolContract(obsidianListNotes, { depth: 1, limit: 2, cursor: c1 });
+    const s2 = p2.structuredContent as { entries: Array<{ path: string }>; nextCursor?: string };
+    expect(s2.entries.map((e) => e.path)).toEqual(['c.md', 'd.md']);
+    expect(listed).toEqual(['']);
+
+    const p3 = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 2,
+      cursor: s2.nextCursor,
+    });
+    const s3 = p3.structuredContent as { entries: Array<{ path: string }>; nextCursor?: string };
+    expect(s3.entries.map((e) => e.path)).toEqual(['e.md']);
+    expect(s3.nextCursor).toBeUndefined();
+    expect(listed).toEqual(['']);
+
+    // Replaying c1 after completion misses cache (walk was deleted) and re-lists cleanly.
+    const replayAfterDone = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 2,
+      cursor: c1,
+    });
+    expect(replayAfterDone.isError).toBeFalsy();
+    expect(
+      (replayAfterDone.structuredContent as { entries: Array<{ path: string }> }).entries.map(
+        (e) => e.path,
+      ),
+    ).toEqual(['c.md', 'd.md']);
+    expect(listed).toEqual(['', '']);
+
+    // TTL expiry: advance past 5 minutes -> cache miss re-lists cleanly.
+    const cAfterReplay = (replayAfterDone.structuredContent as { nextCursor: string }).nextCursor;
+    vi.advanceTimersByTime(5 * 60_000 + 1);
+    const afterExpiry = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 2,
+      cursor: cAfterReplay,
+    });
+    expect(
+      (afterExpiry.structuredContent as { entries: Array<{ path: string }> }).entries.map(
+        (e) => e.path,
+      ),
+    ).toEqual(['e.md']);
+    expect(listed).toEqual(['', '', '']);
+
+    // Unknown walk id in cursor: misses cache, re-lists cleanly.
+    const decodedC1 = decodeCursor(c1, createMockContext());
+    const unknownWalkCursor = encodeCursor({ ...decodedC1, walk: 'unknown-walk-id' });
+    const afterUnknown = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 2,
+      cursor: unknownWalkCursor,
+    });
+    expect(
+      (afterUnknown.structuredContent as { entries: Array<{ path: string }> }).entries.map(
+        (e) => e.path,
+      ),
+    ).toEqual(['c.md', 'd.md']);
+    expect(listed).toHaveLength(4);
+
+    // Process restart / multi-instance (fresh ObsidianService): re-lists cleanly.
+    const fresh = installVault(vault);
+    const onFreshSvc = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 5,
+      cursor: c1,
+    });
+    expect(
+      (onFreshSvc.structuredContent as { entries: Array<{ path: string }> }).entries.map(
+        (e) => e.path,
+      ),
+    ).toEqual(['c.md', 'd.md', 'e.md']);
+    expect(fresh.listed).toEqual(['']);
+
+    // Mutation on cache miss — entry inserted before `after` ('b.md'): locates 'b.md' and resumes at 'c.md'.
+    const shifted = installVault({ '': ['0.md', 'a.md', 'b.md', 'c.md', 'd.md'] });
+    const afterShift = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 5,
+      cursor: c1,
+    });
+    expect(
+      (afterShift.structuredContent as { entries: Array<{ path: string }> }).entries.map(
+        (e) => e.path,
+      ),
+    ).toEqual(['c.md', 'd.md']);
+    expect(shifted.listed).toEqual(['']);
+
+    // Mutation on cache miss — `after` ('b.md') deleted: falls back to Math.min(i, filtered.length).
+    const deleted = installVault({ '': ['a.md', 'c.md', 'd.md', 'e.md'] });
+    const afterDelete = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      limit: 5,
+      cursor: c1,
+    });
+    // i=2, filtered=['a.md','c.md','d.md','e.md'] -> resumes at index 2 ('d.md', 'e.md').
+    expect(
+      (afterDelete.structuredContent as { entries: Array<{ path: string }> }).entries.map(
+        (e) => e.path,
+      ),
+    ).toEqual(['d.md', 'e.md']);
+    expect(deleted.listed).toEqual(['']);
+  });
+
+  it('round-trips entries and subdirectories containing backslashes across pages', async () => {
+    installVault({
+      '': ['a.md', 'b\\c.md', 'd.md'],
+    });
+
+    const flatSeen: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const res = await runToolContract(obsidianListNotes, {
+        depth: 1,
+        limit: 1,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(res.isError, `flat page ${page}`).toBeFalsy();
+      const s = res.structuredContent as {
+        entries: Array<{ path: string }>;
+        nextCursor?: string;
+      };
+      flatSeen.push(...s.entries.map((e) => e.path));
+      cursor = s.nextCursor;
+      if (!cursor) break;
+    }
+    expect(flatSeen).toEqual(['a.md', 'b\\c.md', 'd.md']);
+
+    // Subdirectory containing a backslash at depth 2.
+    installVault({
+      '': ['sub\\dir/', 'z.md'],
+      'sub/dir': ['inside.md'],
+    });
+    const nestedSeen: string[] = [];
+    cursor = undefined;
+    for (let page = 0; page < 5; page++) {
+      const res = await runToolContract(obsidianListNotes, {
+        depth: 2,
+        limit: 1,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(res.isError, `nested page ${page}`).toBeFalsy();
+      const s = res.structuredContent as {
+        entries: Array<{ path: string }>;
+        nextCursor?: string;
+      };
+      nestedSeen.push(...s.entries.map((e) => e.path));
+      cursor = s.nextCursor;
+      if (!cursor) break;
+    }
+    expect(nestedSeen).toEqual(['sub\\dir', 'sub\\dir/inside.md', 'z.md']);
+  });
+
+  it('rejects tampered compact cursors (traversal, slashes, out-of-scope, malformed frame state, bad walk) with 0 upstream calls', async () => {
+    const { listed } = installVault(
+      {
+        '': ['Work/', 'Private/'],
+        Work: ['a.md', 'b.md'],
+        Private: ['secret.md'],
+      },
+      { readPaths: ['work'], denyPaths: ['private'] },
+    );
+
+    const bad: Array<[string, Record<string, unknown>]> = [
+      [
+        'backslash traversal in frame dir',
+        {
+          depth: 2,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 2,
+            frames: [{ d: 'Work\\..\\Private', dp: 2 }],
+          }),
+        },
+      ],
+      [
+        'leading slash in frame dir',
+        {
+          depth: 2,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 2,
+            frames: [{ d: '/Work', dp: 2 }],
+          }),
+        },
+      ],
+      [
+        'trailing slash in frame dir',
+        {
+          depth: 2,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 2,
+            frames: [{ d: 'Work/', dp: 2 }],
+          }),
+        },
+      ],
+      [
+        'slash inside after entry',
+        {
+          depth: 2,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 2,
+            frames: [{ d: 'Work', dp: 2, i: 1, after: '../Private/' }],
+          }),
+        },
+      ],
+      [
+        'backslash traversal inside after entry',
+        {
+          depth: 2,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 2,
+            frames: [{ d: 'Work', dp: 2, i: 1, after: '..\\Private' }],
+          }),
+        },
+      ],
+      [
+        'out-of-scope after entry',
+        {
+          depth: 2,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 2,
+            frames: [{ d: '', dp: 1, i: 1, after: 'Private/' }],
+          }),
+        },
+      ],
+      [
+        'zero i in visited frame',
+        {
+          depth: 1,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 1,
+            frames: [{ d: '', dp: 1, i: 0, after: 'Work/' }],
+          }),
+        },
+      ],
+      [
+        'missing after when i is set',
+        {
+          depth: 1,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 1,
+            frames: [{ d: '', dp: 1, i: 1 }],
+          }),
+        },
+      ],
+      [
+        'missing i when after is set',
+        {
+          depth: 1,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 1,
+            frames: [{ d: '', dp: 1, after: 'Work/' }],
+          }),
+        },
+      ],
+      [
+        'non-string walk id',
+        {
+          depth: 1,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 1,
+            walk: 123,
+            frames: [{ d: '', dp: 1, i: 1, after: 'Work/' }],
+          }),
+        },
+      ],
+      [
+        'empty string walk id',
+        {
+          depth: 1,
+          cursor: encodeCursor({
+            offset: 1,
+            limit: 1,
+            tool: 'list_notes',
+            root: '',
+            depth: 1,
+            walk: '',
+            frames: [{ d: '', dp: 1, i: 1, after: 'Work/' }],
+          }),
+        },
+      ],
+    ];
+
+    for (const [label, input] of bad) {
+      const err = await contractErrorOf(obsidianListNotes, input);
+      expect(err, label).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_cursor' },
+      });
+    }
+    expect(listed).toEqual([]);
+  });
+});
+
+describe('obsidian_list_notes / #198 extension normalization and validation', () => {
+  afterEach(() => {
+    setObsidianService(undefined);
+  });
+
+  it('preserves existing behavior for md, .md, .MD, tar.gz, .tar.gz, and empty string', async () => {
+    installVault({ '': ['a.md', 'b.MD', 'c.tar.gz', 'd.txt', 'Sub/'] });
+
+    for (const [extension, expectedExt, expectedPaths] of [
+      ['md', '.md', ['a.md', 'b.MD', 'Sub']],
+      ['.md', '.md', ['a.md', 'b.MD', 'Sub']],
+      ['.MD', '.md', ['a.md', 'b.MD', 'Sub']],
+      ['tar.gz', '.tar.gz', ['c.tar.gz', 'Sub']],
+      ['.tar.gz', '.tar.gz', ['c.tar.gz', 'Sub']],
+      ['', undefined, ['a.md', 'b.MD', 'c.tar.gz', 'd.txt', 'Sub']],
+    ] as const) {
+      const res = await runToolContract(obsidianListNotes, { depth: 1, extension });
+      expect(res.isError, JSON.stringify(extension)).toBeFalsy();
+      const s = res.structuredContent as {
+        entries: Array<{ path: string }>;
+        appliedFilters: { extension?: string };
+      };
+      expect(s.appliedFilters.extension, JSON.stringify(extension)).toBe(expectedExt);
+      expect(
+        s.entries.map((e) => e.path),
+        JSON.stringify(extension),
+      ).toEqual(expectedPaths);
+    }
+  });
+
+  it('normalizes surrounding whitespace and leading dots across filtering, appliedFilters, content[], and cursor binding', async () => {
+    installVault({ '': ['a.md', 'b.md', 'd.txt', 'Sub/'] });
+
+    for (const raw of [' md', 'md ', ' .md ', '..md', '  ...MD  ']) {
+      const res = await runToolContract(obsidianListNotes, { depth: 1, extension: raw });
+      expect(res.isError, JSON.stringify(raw)).toBeFalsy();
+      const s = res.structuredContent as {
+        entries: Array<{ path: string }>;
+        appliedFilters: { extension?: string };
+      };
+      expect(s.appliedFilters.extension, JSON.stringify(raw)).toBe('.md');
+      expect(
+        s.entries.map((e) => e.path),
+        JSON.stringify(raw),
+      ).toEqual(['a.md', 'b.md', 'Sub']);
+      const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text, JSON.stringify(raw)).toContain('extension=`.md`');
+    }
+
+    // Cursor minted with " md" resumes cleanly with "md", ".md", and " .MD ", and rejects "".
+    const p1 = await runToolContract(obsidianListNotes, {
+      depth: 1,
+      extension: ' md',
+      limit: 1,
+    });
+    const c1 = (p1.structuredContent as { nextCursor: string }).nextCursor;
+    for (const resumeExt of ['md', '.md', ' .MD ', '..md']) {
+      const p2 = await runToolContract(obsidianListNotes, {
+        depth: 1,
+        extension: resumeExt,
+        cursor: c1,
+      });
+      expect(p2.isError, resumeExt).toBeFalsy();
+      expect(
+        (p2.structuredContent as { entries: Array<{ path: string }> }).entries.map((e) => e.path),
+      ).toEqual(['b.md']);
+    }
+    const mismatch = await contractErrorOf(obsidianListNotes, {
+      depth: 1,
+      extension: '',
+      cursor: c1,
+    });
+    expect(mismatch).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_cursor' },
+    });
+  });
+
+  it('rejects whitespace-only and dot-only extensions with declared invalid_extension on both wire surfaces and 0 upstream calls', async () => {
+    const { listed } = installVault({ '': ['a.md', 'Sub/'] });
+
+    for (const bad of ['   ', '.', '...', ' . ', '. .', '\t.\n.']) {
+      const res = await runToolContract(obsidianListNotes, { depth: 1, extension: bad });
+      expect(res.isError, JSON.stringify(bad)).toBe(true);
+      const error = (
+        res.structuredContent as {
+          error: {
+            code: number;
+            data: { extension?: string; reason?: string; recovery?: { hint?: string } };
+          };
+        }
+      ).error;
+      expect(error.code, JSON.stringify(bad)).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason, JSON.stringify(bad)).toBe('invalid_extension');
+      expect(error.data.extension, JSON.stringify(bad)).toBe(bad);
+      expect(error.data.recovery?.hint, JSON.stringify(bad)).toBe(
+        declaredRecovery('invalid_extension'),
+      );
+      const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text, JSON.stringify(bad)).toContain(declaredRecovery('invalid_extension'));
+    }
+    expect(listed).toEqual([]);
+  });
+
+  it('normalizes and validates caller-sized extension strings in linear CPU time', async () => {
+    installVault({ '': ['a.md'] });
+    const ctx = createMockContext({ errors: obsidianListNotes.errors });
+
+    await expectLinearCost(
+      (n) => ' .'.repeat(n),
+      async (extension) => {
+        await expect(
+          obsidianListNotes.handler(obsidianListNotes.input.parse({ depth: 1, extension }), ctx),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_extension' },
+        });
+      },
+    );
+
+    await expectLinearCost(
+      (n) => '  \r\n'.repeat(n),
+      async (extension) => {
+        await expect(
+          obsidianListNotes.handler(obsidianListNotes.input.parse({ depth: 1, extension }), ctx),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_extension' },
+        });
+      },
+    );
+
+    await expectLinearCost(
+      (n) => `${'...'.repeat(n)}\ny`,
+      async (extension) => {
+        const out = await obsidianListNotes.handler(
+          obsidianListNotes.input.parse({ depth: 1, extension }),
+          ctx,
+        );
+        expect(out.appliedFilters.extension).toBe('.\ny');
+      },
+    );
+  }, 0);
 });

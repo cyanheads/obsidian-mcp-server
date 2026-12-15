@@ -155,7 +155,7 @@ const ServerConfigSchema = z.object({
   clampLimits: envBoolean
     .default(true)
     .describe(
-      'When true (default), `limit` values above a tool cap on `obsidian_search_notes`, `obsidian_list_notes`, and `obsidian_list_tags` are clamped to the cap with an `enrichment.notice` rather than rejected at schema validation. Set to false to restore strict `.max(cap)` rejection.',
+      'When true (default), `limit` values above a tool cap on `obsidian_search_notes`, `obsidian_list_notes`, `obsidian_list_tags`, and `obsidian_list_commands` are clamped to the cap with an `enrichment.notice` rather than rejected at schema validation. Set to false to restore strict `.max(cap)` rejection.',
     ),
   omnisearchUrl: z
     .string()

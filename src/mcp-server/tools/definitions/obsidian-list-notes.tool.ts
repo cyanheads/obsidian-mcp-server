@@ -62,14 +62,24 @@ interface WalkOpts {
 }
 
 /**
- * One level on the active DFS stack serialized inside `nextCursor`:
+ * Compact DFS frame serialized inside `nextCursor` — O(1) per tree level:
  * - `d`: vault-relative directory path (`''` for vault root)
  * - `dp`: 1-based depth of entries inside `d` (`1 <= dp <= depth`)
- * - `a` / `i`: `PathPolicy`- and filter-checked remaining entries and cursor
- *   index once `d` has been listed; omitted when `d` is queued to fetch next.
+ * - `i` / `after`: 1-based next entry index and the raw entry name emitted
+ *   immediately before it once `d` has been listed; omitted when `d` is queued
+ *   to fetch next.
+ */
+type SerializedWalkFrame =
+  { d: string; dp: number } | { after: string; d: string; dp: number; i: number };
+
+/**
+ * In-memory DFS stack frame while `walkVaultPage` runs. `a` holds the hydrated
+ * `PathPolicy`- and filter-checked listing for `d` once loaded from the walk
+ * cache or fetched upstream.
  */
 interface WalkFrame {
-  a?: string[] | undefined;
+  a?: readonly string[] | undefined;
+  after?: string | undefined;
   d: string;
   dp: number;
   i?: number | undefined;
@@ -79,6 +89,29 @@ interface ListNotesCursorState {
   frames: WalkFrame[];
   limit: number;
   offset: number;
+  walk?: string | undefined;
+}
+
+const INVALID_EXTENSION = Symbol('invalid_extension');
+
+/**
+ * Normalize an optional `extension` filter in linear time. `undefined` and
+ * exact `""` stay unset; non-empty values trim surrounding whitespace and
+ * strip leading `.` characters, lowercasing with a single leading `.`. Values
+ * containing only whitespace and dots return `INVALID_EXTENSION`.
+ */
+function normalizeExtension(
+  raw: string | undefined,
+): string | undefined | typeof INVALID_EXTENSION {
+  if (raw === undefined || raw === '') return undefined;
+  const trimmed = raw.trim();
+  let start = 0;
+  while (start < trimmed.length && trimmed.charCodeAt(start) === 46 /* '.' */) {
+    start++;
+  }
+  const body = trimmed.slice(start);
+  if (body.length === 0 || !/[^\s.]/.test(body)) return INVALID_EXTENSION;
+  return `.${body.toLowerCase()}`;
 }
 
 type StopReason = 'call_budget' | 'entry_cap' | undefined;
@@ -214,6 +247,13 @@ export function buildListNotesTool({ clampLimits = true }: { clampLimits?: boole
     auth: ['tool:obsidian_list_notes:read'],
     errors: [
       {
+        reason: 'invalid_extension',
+        code: JsonRpcErrorCode.ValidationError,
+        when: 'The supplied `extension` contains only whitespace or dots after trimming.',
+        recovery:
+          'Pass a file extension such as "md" or ".md", or omit extension (or pass an empty string) to include all files.',
+      },
+      {
         reason: 'regex_invalid',
         code: JsonRpcErrorCode.ValidationError,
         when: 'The supplied `nameRegex` is not a valid ECMAScript regex.',
@@ -259,6 +299,14 @@ export function buildListNotesTool({ clampLimits = true }: { clampLimits?: boole
         recovery:
           'Read the file with obsidian_get_note instead, or list its parent directory to browse alongside it.',
       },
+      {
+        reason: 'path_traversal',
+        thrownBy: 'service',
+        code: JsonRpcErrorCode.ValidationError,
+        when: 'The path contains a `.` or `..` segment, which is rejected to prevent vault escape.',
+        recovery:
+          'Supply a vault-relative path with no `.` or `..` segments, e.g. "Projects/Note.md". Use obsidian_list_notes to browse the vault.',
+      },
     ],
 
     async handler(input, ctx) {
@@ -286,11 +334,14 @@ export function buildListNotesTool({ clampLimits = true }: { clampLimits?: boole
         }
       }
 
-      const ext = input.extension
-        ? input.extension.startsWith('.')
-          ? input.extension.toLowerCase()
-          : `.${input.extension.toLowerCase()}`
-        : undefined;
+      const ext = normalizeExtension(input.extension);
+      if (ext === INVALID_EXTENSION) {
+        throw ctx.fail(
+          'invalid_extension',
+          'Invalid extension filter: value contains only whitespace or dots.',
+          { extension: input.extension },
+        );
+      }
 
       const rootDir = trimSlashes(input.path ?? '');
       const opts: WalkOpts = { depth, regex, ext };
@@ -313,22 +364,45 @@ export function buildListNotesTool({ clampLimits = true }: { clampLimits?: boole
         ctx,
       });
 
-      const frames: WalkFrame[] = cursorState ? cursorState.frames : [{ d: rootDir, dp: 1 }];
-      const walk = await walkVaultPage(svc, ctx, frames, limit, opts);
+      const walkKey = JSON.stringify([rootDir, depth, ext ?? null, nameRegex ?? null]);
+      const cachedWalk =
+        cursorState?.walk !== undefined ? svc.getListWalk(cursorState.walk, walkKey) : undefined;
 
-      const nextCursor =
-        walk.remainingFrames.length > 0
-          ? encodeCursor({
-              offset: startOffset + walk.entries.length,
-              limit,
-              tool: 'list_notes',
-              root: rootDir,
-              depth,
-              ...(ext ? { ext } : {}),
-              ...(nameRegex ? { rx: nameRegex } : {}),
-              frames: walk.remainingFrames,
-            })
-          : undefined;
+      const frames: WalkFrame[] = cursorState ? cursorState.frames : [{ d: rootDir, dp: 1 }];
+      const walk = await walkVaultPage(svc, ctx, frames, limit, opts, cachedWalk);
+
+      let nextCursor: string | undefined;
+      if (walk.remainingFrames.length === 0) {
+        if (cursorState?.walk !== undefined) {
+          svc.deleteListWalk(cursorState.walk, walkKey);
+        }
+      } else {
+        const nextListings = new Map<string, readonly string[]>();
+        for (const frame of walk.remainingFrames) {
+          if (!('i' in frame)) continue;
+          const entriesForDir = walk.pageListings.get(frame.d) ?? cachedWalk?.get(frame.d);
+          if (entriesForDir !== undefined) {
+            nextListings.set(frame.d, entriesForDir);
+          }
+        }
+        let walkId: string | undefined;
+        if (nextListings.size > 0 && !ctx.signal.aborted) {
+          walkId = svc.saveListWalk(cursorState?.walk, walkKey, nextListings);
+        } else if (cursorState?.walk !== undefined) {
+          svc.deleteListWalk(cursorState.walk, walkKey);
+        }
+        nextCursor = encodeCursor({
+          offset: startOffset + walk.entries.length,
+          limit,
+          tool: 'list_notes',
+          root: rootDir,
+          depth,
+          ...(ext ? { ext } : {}),
+          ...(nameRegex ? { rx: nameRegex } : {}),
+          ...(walkId !== undefined ? { walk: walkId } : {}),
+          frames: walk.remainingFrames,
+        });
+      }
 
       const excluded = buildExcluded(walk.stopReason, limit, svc.callBudgetMs);
 
@@ -450,40 +524,51 @@ function matchesWalkFilters(raw: string, opts: WalkOpts): boolean {
 }
 
 /**
- * Pop finished in-memory frames and advance the top frame past any filtered
- * entries so an exact page boundary emits no `nextCursor` or `excluded`.
- * Never fetches unvisited frames (`a === undefined`).
+ * Locate the next entry index in `filtered` strictly after `after`.
+ * Fast-paths O(1) when the listing is unchanged (`filtered[index - 1] === after`),
+ * falls back to scanning for `after` if earlier entries shifted, and clamps to
+ * `Math.min(index, filtered.length)` if `after` was removed between pages.
  */
-function pruneExhaustedFrames(frames: WalkFrame[], opts: WalkOpts): void {
+function resolveResumeIndex(filtered: readonly string[], index: number, after: string): number {
+  if (index >= 1 && index <= filtered.length && filtered[index - 1] === after) {
+    return index;
+  }
+  const found = filtered.indexOf(after);
+  if (found >= 0) return found + 1;
+  return Math.min(index, filtered.length);
+}
+
+/**
+ * Pop finished hydrated frames so an exact page boundary emits no `nextCursor`
+ * or `excluded`. Never fetches or looks up unhydrated frames (`a === undefined`).
+ */
+function pruneExhaustedFrames(frames: WalkFrame[]): void {
   while (frames.length > 0) {
     const top = frames.at(-1);
     if (!top || top.a === undefined) return;
-    for (let idx = top.i ?? 0; idx < top.a.length; idx++) {
-      const entry = top.a[idx];
-      if (entry !== undefined && matchesWalkFilters(entry, opts)) {
-        top.i = idx;
-        return;
-      }
-    }
+    if ((top.i ?? 0) < top.a.length) return;
     frames.pop();
   }
 }
 
 /**
- * Compact remaining frames for cursor storage: drop exhausted ancestors and
- * slice already-consumed entries off `a` so cursors stay small and contain
- * only pending `PathPolicy`-filtered paths.
+ * Compact remaining frames for cursor storage: drop exhausted hydrated frames
+ * and emit only O(1) position markers (`{ d, dp }` or `{ d, dp, i, after }`)
+ * per active DFS level.
  */
-function serializeFrames(frames: WalkFrame[], opts: WalkOpts): WalkFrame[] {
-  const out: WalkFrame[] = [];
+function serializeFrames(frames: WalkFrame[]): SerializedWalkFrame[] {
+  const out: SerializedWalkFrame[] = [];
   for (const frame of frames) {
     if (frame.a === undefined) {
-      out.push({ d: frame.d, dp: frame.dp });
+      if (frame.i !== undefined && frame.after !== undefined) {
+        out.push({ d: frame.d, dp: frame.dp, i: frame.i, after: frame.after });
+      } else {
+        out.push({ d: frame.d, dp: frame.dp });
+      }
       continue;
     }
-    const remaining = frame.a.slice(frame.i ?? 0).filter((raw) => matchesWalkFilters(raw, opts));
-    if (remaining.length > 0) {
-      out.push({ d: frame.d, dp: frame.dp, a: remaining, i: 0 });
+    if (frame.i !== undefined && frame.after !== undefined && frame.i < frame.a.length) {
+      out.push({ d: frame.d, dp: frame.dp, i: frame.i, after: frame.after });
     }
   }
   return out;
@@ -492,11 +577,13 @@ function serializeFrames(frames: WalkFrame[], opts: WalkOpts): WalkFrame[] {
 /**
  * Iterative DFS walk over `frames`, bounded by `limit` and the shared call
  * budget. Produces the exact DFS order of the recursive walk while allowing
- * clean pause-and-resume at any entry or subdirectory boundary. Sub-directory
- * 404s (`dp > 1`) are swallowed because the vault can shift mid-walk; a 404 at
- * `dp === 1` propagates as `directory_missing`. After at least one completed
- * listing, either remaining budget `<= CALL_BUDGET_RESERVE_MS` or a subsequent
- * `obsidian_timeout` (without caller abort) pauses the walk with
+ * clean pause-and-resume at any entry or subdirectory boundary. Hydrates
+ * previously-listed frames from `cachedWalk` with zero upstream calls on cache
+ * hit, and falls back to re-listing via `svc.listFiles` on cache miss.
+ * Sub-directory 404s (`dp > 1`) are swallowed because the vault can shift
+ * mid-walk; a 404 at `dp === 1` propagates as `directory_missing`. After at
+ * least one completed listing, either remaining budget `<= CALL_BUDGET_RESERVE_MS`
+ * or a subsequent `obsidian_timeout` (without caller abort) pauses the walk with
  * `stopReason: 'call_budget'`; zero completed listings still throw
  * `obsidian_timeout`.
  */
@@ -506,21 +593,24 @@ async function walkVaultPage(
   frames: WalkFrame[],
   limit: number,
   opts: WalkOpts,
+  cachedWalk: ReadonlyMap<string, readonly string[]> | undefined,
 ): Promise<{
   entries: Entry[];
-  remainingFrames: WalkFrame[];
+  pageListings: Map<string, readonly string[]>;
+  remainingFrames: SerializedWalkFrame[];
   stopReason: StopReason;
   totalDirs: number;
   totalFiles: number;
 }> {
   const entries: Entry[] = [];
+  const pageListings = new Map<string, readonly string[]>();
   let totalFiles = 0;
   let totalDirs = 0;
   let completedListings = 0;
   let stopReason: StopReason;
 
   while (frames.length > 0) {
-    pruneExhaustedFrames(frames, opts);
+    pruneExhaustedFrames(frames);
     if (frames.length === 0) break;
 
     if (entries.length >= limit) {
@@ -532,40 +622,48 @@ async function walkVaultPage(
     if (!top) break;
 
     if (top.a === undefined) {
-      if (completedListings >= 1 && svc.callRemainingMs(ctx) <= CALL_BUDGET_RESERVE_MS) {
-        stopReason = 'call_budget';
-        break;
-      }
-
-      let listing: { files: string[] };
-      try {
-        listing = await svc.listFiles(ctx, top.d);
-      } catch (err) {
-        if (top.dp > 1 && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-          ctx.log.warning('Subdirectory disappeared during walk; skipping', { dir: top.d });
-          frames.pop();
-          continue;
-        }
-        if (
-          completedListings >= 1 &&
-          !ctx.signal.aborted &&
-          err instanceof McpError &&
-          err.data?.reason === 'obsidian_timeout'
-        ) {
+      const resumed =
+        top.i !== undefined && top.after !== undefined ? { i: top.i, after: top.after } : undefined;
+      let listed = resumed ? cachedWalk?.get(top.d) : undefined;
+      if (listed === undefined) {
+        if (completedListings >= 1 && svc.callRemainingMs(ctx) <= CALL_BUDGET_RESERVE_MS) {
           stopReason = 'call_budget';
           break;
         }
-        throw err;
+
+        let listing: { files: string[] };
+        try {
+          listing = await svc.listFiles(ctx, top.d);
+        } catch (err) {
+          if (top.dp > 1 && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+            ctx.log.warning('Subdirectory disappeared during walk; skipping', { dir: top.d });
+            frames.pop();
+            continue;
+          }
+          if (
+            completedListings >= 1 &&
+            !ctx.signal.aborted &&
+            err instanceof McpError &&
+            err.data?.reason === 'obsidian_timeout'
+          ) {
+            stopReason = 'call_budget';
+            break;
+          }
+          throw err;
+        }
+
+        completedListings++;
+        listed = listing.files.filter((raw) => matchesWalkFilters(raw, opts));
       }
 
-      completedListings++;
-      const filtered = listing.files.filter((raw) => matchesWalkFilters(raw, opts));
-      if (filtered.length === 0) {
+      const nextIdx = resumed ? resolveResumeIndex(listed, resumed.i, resumed.after) : 0;
+      if (nextIdx >= listed.length) {
         frames.pop();
         continue;
       }
-      top.a = filtered;
-      top.i = 0;
+      top.a = listed;
+      top.i = nextIdx;
+      pageListings.set(top.d, listed);
     }
 
     const idx = top.i ?? 0;
@@ -575,6 +673,7 @@ async function walkVaultPage(
       continue;
     }
     top.i = idx + 1;
+    top.after = raw;
 
     const isDir = raw.endsWith('/');
     const name = isDir ? raw.slice(0, -1) : raw;
@@ -591,12 +690,12 @@ async function walkVaultPage(
     }
   }
 
-  const remainingFrames = serializeFrames(frames, opts);
+  const remainingFrames = serializeFrames(frames);
   if (remainingFrames.length === 0) {
     stopReason = undefined;
   }
 
-  return { entries, totalFiles, totalDirs, remainingFrames, stopReason };
+  return { entries, pageListings, totalFiles, totalDirs, remainingFrames, stopReason };
 }
 
 /** True when a vault-relative path contains a `.` or `..` traversal segment on either separator. */
@@ -606,18 +705,16 @@ function hasTraversalSegment(path: string): boolean {
 
 /** Validate a relative descendant path beneath `root` stored in a cursor frame (`dp > 1`). */
 function isValidRelativeFrameDir(rel: string): boolean {
-  if (rel.startsWith('/') || rel.endsWith('/') || rel.includes('\\')) return false;
+  if (rel.startsWith('/') || rel.endsWith('/') || hasTraversalSegment(rel)) return false;
   const segments = rel.split('/');
-  return segments.every((s) => s.length > 0 && s !== '.' && s !== '..');
+  return segments.every((s) => s.length > 0);
 }
 
-/** Validate a single-segment child entry name stored in a cursor frame's `a` array. */
+/** Validate a single-segment child entry name stored in a cursor frame's `after` field. */
 function isValidRawEntry(raw: unknown): raw is string {
   if (typeof raw !== 'string' || raw.length === 0) return false;
   const name = raw.endsWith('/') ? raw.slice(0, -1) : raw;
-  return (
-    name.length > 0 && !name.includes('/') && !name.includes('\\') && name !== '.' && name !== '..'
-  );
+  return name.length > 0 && !name.includes('/') && !hasTraversalSegment(name);
 }
 
 /**
@@ -638,7 +735,7 @@ function decodeListNotesCursor(
   svc: ObsidianService,
   ctx: Context,
 ): ListNotesCursorState | undefined {
-  if (cursor === undefined) return undefined;
+  if (cursor === undefined || cursor === '') return undefined;
   const decoded = decodeCursor(cursor, ctx);
   if (decoded.tool !== 'list_notes') {
     throw invalidCursorError(cursor, 'cursor belongs to a different tool.');
@@ -668,6 +765,12 @@ function decodeListNotesCursor(
     );
   }
   if (
+    decoded.walk !== undefined &&
+    (typeof decoded.walk !== 'string' || decoded.walk.length === 0)
+  ) {
+    throw invalidCursorError(cursor, 'cursor walk reference must be a non-empty string.');
+  }
+  if (
     !Array.isArray(decoded.frames) ||
     decoded.frames.length === 0 ||
     decoded.frames.length > expected.depth
@@ -684,7 +787,7 @@ function decodeListNotesCursor(
     if (!isRecord(rawFrame)) {
       throw invalidCursorError(cursor, 'malformed walk frame in cursor.');
     }
-    const { d, dp, a, i } = rawFrame;
+    const { d, dp, i, after } = rawFrame;
     if (typeof d !== 'string') {
       throw invalidCursorError(cursor, 'invalid directory path in cursor frame.');
     }
@@ -736,7 +839,7 @@ function decodeListNotesCursor(
     }
 
     const isTop = idx === decoded.frames.length - 1;
-    if (a === undefined && i === undefined) {
+    if (i === undefined && after === undefined) {
       if (!isTop) {
         throw invalidCursorError(cursor, 'only the top cursor frame may be unvisited.');
       }
@@ -746,39 +849,30 @@ function decodeListNotesCursor(
       continue;
     }
 
-    if (
-      !Array.isArray(a) ||
-      typeof i !== 'number' ||
-      !Number.isSafeInteger(i) ||
-      i < 0 ||
-      i >= a.length
-    ) {
+    if (typeof i !== 'number' || !Number.isSafeInteger(i) || i < 1 || !isValidRawEntry(after)) {
       throw invalidCursorError(cursor, 'invalid frame listing state in cursor.');
     }
 
-    const validatedEntries: string[] = [];
-    for (let j = i; j < a.length; j++) {
-      const entryRaw: unknown = a[j];
-      if (!isValidRawEntry(entryRaw)) {
-        throw invalidCursorError(cursor, 'invalid entry name in cursor frame.');
+    if (policy.restrictsReads) {
+      const isDir = after.endsWith('/');
+      const name = isDir ? after.slice(0, -1) : after;
+      const fullPath = d ? `${d}/${name}` : name;
+      if (!policy.isReadable(fullPath) && !(isDir && policy.isScopeAncestor(fullPath))) {
+        throw invalidCursorError(cursor, 'cursor entry is outside the active path policy.');
       }
-      if (policy.restrictsReads) {
-        const isDir = entryRaw.endsWith('/');
-        const name = isDir ? entryRaw.slice(0, -1) : entryRaw;
-        const fullPath = d ? `${d}/${name}` : name;
-        if (!policy.isReadable(fullPath) && !(isDir && policy.isScopeAncestor(fullPath))) {
-          throw invalidCursorError(cursor, 'cursor entry is outside the active path policy.');
-        }
-      }
-      validatedEntries.push(entryRaw);
     }
 
-    const frame: WalkFrame = { d, dp, a: validatedEntries, i: 0 };
+    const frame: WalkFrame = { d, dp, i, after };
     frames.push(frame);
     prev = frame;
   }
 
-  return { offset: decoded.offset, limit: decoded.limit, frames };
+  return {
+    offset: decoded.offset,
+    limit: decoded.limit,
+    frames,
+    ...(decoded.walk !== undefined ? { walk: decoded.walk } : {}),
+  };
 }
 
 /**
