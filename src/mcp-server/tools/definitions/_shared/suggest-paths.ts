@@ -8,8 +8,10 @@
  *    the caller can disclose the substitution. The fallback is reachable on
  *    every host: the plugin's `note+json` and document-map reads resolve
  *    through Obsidian's case-sensitive vault index even on a case-insensitive
- *    filesystem (macOS, Windows). Only the raw-markdown read case-folds there,
- *    answering 200 for a wrong-case path before any fallback runs.
+ *    filesystem (macOS, Windows). `obsidian_get_note` routes `.md` `content`
+ *    reads through `note+json` for the same guarantee; only non-`.md` raw
+ *    reads still use `text/markdown` (which case-folds there and is
+ *    cross-checked via `findCaseVariants`).
  *
  * 2. **"Did you mean" suggestions.** When no case match exists but the parent
  *    directory has near-matches (e.g., extension-stripped variants), re-throw
@@ -165,18 +167,24 @@ export interface CaseVariants {
   variants: string[];
 }
 
+/** Per-attempt ceiling for best-effort post-200 case-disclosure listings. */
+const BEST_EFFORT_LIST_TIMEOUT_MS = 2_000;
+
 /**
  * Read the parent folder listing for files that differ from `path` only in
  * letter case. A listing that fails, or that the read scope withholds, reads
  * as empty, so no path outside the read scope is ever named; the caller's
- * cancellation propagates as itself.
+ * cancellation propagates as itself. Pass `{ bestEffort: true }` after an
+ * already-succeeded read so the optional lookup runs once with a short timeout
+ * and never retries or stalls the primary answer.
  */
 export async function findCaseVariants(
   ctx: Context,
   svc: ObsidianService,
   path: string,
+  opts?: { bestEffort?: boolean },
 ): Promise<CaseVariants> {
-  const { caseMatches } = await probeParentDir(ctx, svc, path);
+  const { caseMatches } = await probeParentDir(ctx, svc, path, opts);
   const normalized = trimSlashes(path);
   return {
     exact: caseMatches.includes(normalized),
@@ -236,6 +244,7 @@ async function probeParentDir(
   ctx: Context,
   svc: ObsidianService,
   path: string,
+  opts?: { bestEffort?: boolean },
 ): Promise<ProbeResult> {
   const empty: ProbeResult = { caseMatches: [], extInsensitive: [] };
   const normalized = trimSlashes(path);
@@ -248,7 +257,11 @@ async function probeParentDir(
 
   let entries: string[];
   try {
-    const listing = await svc.listFiles(ctx, dir);
+    const listing = await svc.listFiles(
+      ctx,
+      dir,
+      opts?.bestEffort ? { retry: false, timeoutMs: BEST_EFFORT_LIST_TIMEOUT_MS } : undefined,
+    );
     entries = listing.files;
   } catch (err) {
     // The caller's cancellation is not a listing that came back empty.

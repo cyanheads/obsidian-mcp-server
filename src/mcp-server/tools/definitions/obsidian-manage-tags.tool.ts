@@ -12,7 +12,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { listTagsFromContent, reconcileTags } from '@/services/obsidian/frontmatter-ops.js';
+import {
+  findInvalidTags,
+  listTagsFromContent,
+  reconcileTags,
+} from '@/services/obsidian/frontmatter-ops.js';
 import { getObsidianService } from '@/services/obsidian/obsidian-service.js';
 import { inlineCode } from './_shared/markdown.js';
 import { TargetSchema } from './_shared/schemas.js';
@@ -109,6 +113,13 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
       recovery: 'Pass a non-empty `tags` array (without `#`), e.g. `["draft", "wip"]`.',
     },
     {
+      reason: 'invalid_tag',
+      code: JsonRpcErrorCode.ValidationError,
+      when: '`operation` is "add" and one or more entries in `tags` are not valid Obsidian tags (empty after stripping leading `#`, all ASCII digits such as `2024`, or containing whitespace, `#`, commas, or other disallowed punctuation). Nothing is written.',
+      recovery:
+        'Use non-empty tag names with at least one non-digit character and no whitespace or punctuation other than `-`, `_`, and `/` (for example, `2024-notes` or `project/sub`), then retry.',
+    },
+    {
       reason: 'frontmatter_invalid',
       code: JsonRpcErrorCode.ValidationError,
       when: '`location` reaches the frontmatter and the note\'s existing block does not parse as a mapping of properties, or the tag change would leave YAML that cannot be re-emitted. Nothing is written — the note keeps its original bytes, and under `location: "both"` the inline half is skipped too rather than applied on its own.',
@@ -175,9 +186,9 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
   async handler(input, ctx) {
     const svc = getObsidianService();
     const { target } = input;
-    const note = await svc.getNoteJson(ctx, target);
 
     if (input.operation === 'list') {
+      const note = await svc.getNoteJson(ctx, target);
       const split = listTagsFromContent(note.content, note.frontmatter);
       const all = Array.from(new Set([...split.frontmatter, ...split.inline]));
       return {
@@ -197,8 +208,23 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
       );
     }
 
+    if (input.operation === 'add') {
+      const invalidTags = findInvalidTags(input.tags);
+      if (invalidTags.length > 0) {
+        throw ctx.fail('invalid_tag', invalidTagMessage(invalidTags), { invalidTags });
+      }
+    }
+
+    // Gate write scope before reading (or in one read for active/periodic) and pin the write target.
+    const { note, pinned: pathTarget } = await svc.getWritableNoteJson(ctx, target);
+
     const reconciled = reconcileTags(note.content, input.tags, input.operation, input.location);
     if (!reconciled.ok) {
+      if (reconciled.reason === 'invalid_tag') {
+        throw ctx.fail('invalid_tag', invalidTagMessage(reconciled.invalidTags), {
+          invalidTags: reconciled.invalidTags,
+        });
+      }
       throw ctx.fail(
         'frontmatter_invalid',
         `Cannot ${input.operation} tags in ${note.path}: its frontmatter block is not safely editable — ${reconciled.problem}`,
@@ -222,8 +248,6 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
       };
     }
 
-    // Write and read back the note the first read returned, never a re-resolution of `target`.
-    const pathTarget = svc.pinTarget(target, note.path);
     await svc.writeNote(ctx, pathTarget, reconciled.content, 'markdown');
     const after = await svc.getNoteJson(ctx, pathTarget);
     // Delivered bytes — not after.stat.size (see ObsidianService.tryGetSize).
@@ -278,4 +302,8 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
 function formatTags(tags: string[]): string {
   if (tags.length === 0) return '_(none)_';
   return tags.map((t) => inlineCode(`#${t}`)).join(' ');
+}
+
+function invalidTagMessage(invalidTags: readonly string[]): string {
+  return `Cannot add invalid tag${invalidTags.length === 1 ? '' : 's'}: ${invalidTags.map((t) => JSON.stringify(t)).join(', ')}.`;
 }

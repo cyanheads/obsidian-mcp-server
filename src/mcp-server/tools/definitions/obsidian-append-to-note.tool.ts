@@ -37,7 +37,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
     sectionTargeted: z
       .boolean()
       .describe(
-        'True when the append went to a heading/block/frontmatter section (PATCH); false for whole-file appends (POST).',
+        'True when the append targeted a heading, block, or frontmatter section; false for whole-file appends.',
       ),
     sectionTarget: z
       .string()
@@ -48,7 +48,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
     created: z
       .boolean()
       .describe(
-        'True when the whole-file append created a new file. Always false for section appends — PATCH requires the file to exist. Best-effort under concurrent writers, racy between the existence check and the write.',
+        'True when the whole-file append created a new file. Always false for section appends, which require the file to exist. Best-effort under concurrent writers, racy between the existence check and the write.',
       ),
     previousSizeInBytes: z
       .number()
@@ -81,7 +81,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
       reason: 'note_missing',
       thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Section append targets a path that does not resolve to an existing note (PATCH requires the file to exist).',
+      when: 'Section append targets a path that does not resolve to an existing note (section appends require the file to exist).',
       recovery:
         'Verify the path with obsidian_list_notes, or omit `section` to fall back to whole-file append (which creates the note if missing).',
     },
@@ -157,6 +157,14 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
         'Use obsidian_replace_in_note to place the content directly, or to remove or rename the repeated definition at `line`, then retry the section append.',
     },
     {
+      reason: 'frontmatter_invalid',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Section append targeted a note whose existing YAML frontmatter could not be parsed by the Local REST API; the file was left untouched.',
+      recovery:
+        'Repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or rewrite the note with obsidian_write_note (overwrite: true), then retry.',
+    },
+    {
       reason: 'patch_rejected',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
@@ -190,7 +198,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
      * presence probe and the write itself act on the same concrete file —
      * avoids re-resolving `active` / `periodic` targets across calls.
      */
-    const pathTarget = await svc.resolveTarget(ctx, input.target);
+    const pathTarget = await svc.resolveWritableTarget(ctx, input.target);
     const { path } = pathTarget;
 
     if (input.section) {

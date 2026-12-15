@@ -95,9 +95,9 @@ export const obsidianManageFrontmatter = tool('obsidian_manage_frontmatter', {
     {
       reason: 'frontmatter_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: '`operation` is "delete" and the note\'s existing frontmatter does not parse as a mapping of properties, or removing the key would leave YAML that cannot be re-emitted (an alias whose anchor went with it). Nothing is written — the note keeps its original bytes.',
+      when: '`operation` is `"set"` or `"delete"` and the note\'s existing YAML frontmatter could not be parsed as a mapping of properties, or removing the key would leave YAML that cannot be re-emitted (an alias whose anchor went with it). Nothing is written — the note keeps its original bytes.',
       recovery:
-        'Read the block with obsidian_get_note (format "content"), repair the YAML between the `---` fences, then retry the delete.',
+        'Read the note with obsidian_get_note (format "content"), repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or obsidian_write_note (overwrite: true), then retry.',
     },
     {
       reason: 'note_missing',
@@ -162,7 +162,7 @@ export const obsidianManageFrontmatter = tool('obsidian_manage_frontmatter', {
 
     if (input.operation === 'get') {
       const note = await svc.getNoteJson(ctx, target);
-      const exists = input.key in note.frontmatter;
+      const exists = Object.hasOwn(note.frontmatter, input.key);
       return {
         result: {
           operation: 'get' as const,
@@ -180,7 +180,7 @@ export const obsidianManageFrontmatter = tool('obsidian_manage_frontmatter', {
           operation: input.operation,
         });
       }
-      const pathTarget = await svc.resolveTarget(ctx, target);
+      const pathTarget = await svc.resolveWritableTarget(ctx, target);
       const { path } = pathTarget;
       const previousSizeInBytes = await svc.getSize(ctx, pathTarget);
       await svc.patchNote(ctx, pathTarget, JSON.stringify(input.value), {
@@ -205,9 +205,8 @@ export const obsidianManageFrontmatter = tool('obsidian_manage_frontmatter', {
       };
     }
 
-    const note = await svc.getNoteJson(ctx, target);
-    // The write goes to the note this read returned, never to a second resolution of `target`.
-    const pathTarget = svc.pinTarget(target, note.path);
+    // Gate write scope before reading (or in one read for active/periodic) and pin the write target.
+    const { note, pinned: pathTarget } = await svc.getWritableNoteJson(ctx, target);
     // Delivered bytes — not note.stat.size (see ObsidianService.tryGetSize).
     const previousSizeInBytes = Buffer.byteLength(note.content, 'utf8');
     const edit = deleteFrontmatterKey(note.content, input.key);

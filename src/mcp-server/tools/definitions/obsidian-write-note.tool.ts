@@ -92,7 +92,7 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
       reason: 'note_missing',
       thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Section replace targets a path that does not resolve to an existing note (PATCH requires the file to exist).',
+      when: 'Section replace targets a path that does not resolve to an existing note (section replaces require the file to exist).',
       recovery:
         'Verify the path with obsidian_list_notes, or omit `section` to fall back to whole-file write (which creates the note when it is absent).',
     },
@@ -159,6 +159,14 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
         'Use obsidian_replace_in_note to place the new body directly, or to remove or rename the repeated definition at `line`, then retry the section write.',
     },
     {
+      reason: 'frontmatter_invalid',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Section replace targeted a note whose existing YAML frontmatter could not be parsed by the Local REST API; the file was left untouched.',
+      recovery:
+        'Repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or rewrite the note with obsidian_write_note (overwrite: true), then retry.',
+    },
+    {
       reason: 'patch_rejected',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
@@ -192,7 +200,7 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
      * presence probe and the write act on the same concrete file — avoids
      * re-resolving `active` / `periodic` targets across calls.
      */
-    const pathTarget = await svc.resolveTarget(ctx, input.target);
+    const pathTarget = await svc.resolveWritableTarget(ctx, input.target);
     const { path } = pathTarget;
 
     if (input.section) {

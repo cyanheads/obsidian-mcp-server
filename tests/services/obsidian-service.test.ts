@@ -8,9 +8,10 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   encodeVaultPath,
+  type ObsidianFetch,
   ObsidianService,
   trimSlashes,
 } from '@/services/obsidian/obsidian-service.js';
@@ -2094,5 +2095,315 @@ describe('ObsidianService.getDocumentMap — an active or periodic target is res
       frontmatterFields: ['status'],
     });
     expect(vault.requests).toEqual([`GET ${route}`, 'GET /', `GET /vault/${first}`]);
+  });
+});
+
+describe('ObsidianService — bounded TTL/LRU list-notes walk cache', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('stores, updates in place, isolates by key, copies arrays, deletes on completion, and clears on close()', async () => {
+    const svc = new ObsidianService(makeTestConfig());
+    const keyA = JSON.stringify(['', 2, null, null]);
+    const keyB = JSON.stringify(['Projects', 2, null, null]);
+
+    const sourceFiles = ['a.md', 'b.md'];
+    const id = svc.saveListWalk(undefined, keyA, new Map([['', sourceFiles]]));
+    expect(id).toEqual(expect.any(String));
+
+    // Mutating the caller's array after saving must not affect the cached snapshot.
+    sourceFiles.push('mutated.md');
+    expect(svc.getListWalk(id, keyA)?.get('')).toEqual(['a.md', 'b.md']);
+    // Wrong key misses without deleting the original walk.
+    expect(svc.getListWalk(id, keyB)).toBeUndefined();
+    expect(svc.getListWalk(id, keyA)?.get('')).toEqual(['a.md', 'b.md']);
+
+    // Updating the same live walk reuses the id and replaces its directory set.
+    const updatedId = svc.saveListWalk(
+      id,
+      keyA,
+      new Map([
+        ['', ['a.md', 'b.md']],
+        ['Sub', ['c.md']],
+      ]),
+    );
+    expect(updatedId).toBe(id);
+    expect(svc.getListWalk(id, keyA)?.get('Sub')).toEqual(['c.md']);
+
+    // deleteListWalk with wrong key leaves the entry intact; matching key removes it.
+    svc.deleteListWalk(id, keyB);
+    expect(svc.getListWalk(id, keyA)?.get('Sub')).toEqual(['c.md']);
+    svc.deleteListWalk(id, keyA);
+    expect(svc.getListWalk(id, keyA)).toBeUndefined();
+
+    // close() clears all cached walks.
+    const id2 = svc.saveListWalk(undefined, keyA, new Map([['', ['z.md']]]));
+    expect(svc.getListWalk(id2, keyA)?.get('')).toEqual(['z.md']);
+    await svc.close();
+    expect(svc.getListWalk(id2, keyA)).toBeUndefined();
+  });
+
+  it('expires walks after 5 minutes of inactivity and refreshes TTL on read', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse('2026-12-15T00:00:00Z'));
+
+    const svc = new ObsidianService(makeTestConfig());
+    const key = JSON.stringify(['', 1, null, null]);
+    const id = svc.saveListWalk(undefined, key, new Map([['', ['a.md']]]));
+
+    // Reading at 4 min refreshes the 5-minute TTL.
+    vi.advanceTimersByTime(4 * 60_000);
+    expect(svc.getListWalk(id, key)?.get('')).toEqual(['a.md']);
+
+    // 4 minutes after the refresh (8 min total) it is still live.
+    vi.advanceTimersByTime(4 * 60_000);
+    expect(svc.getListWalk(id, key)?.get('')).toEqual(['a.md']);
+
+    // Past 5 minutes of inactivity it expires.
+    vi.advanceTimersByTime(5 * 60_000 + 1);
+    expect(svc.getListWalk(id, key)).toBeUndefined();
+  });
+
+  it('enforces the 32 Mi-char budget by skipping oversized walks and evicting least recently read walks', () => {
+    const svc = new ObsidianService(makeTestConfig());
+    const key = (tag: string) => JSON.stringify([tag, 1, null, null]);
+
+    // Single walk exceeding 32 Mi chars is skipped (never unbounded memory).
+    const giant = Array.from({ length: 34 }, () => 'x'.repeat(1024 * 1024));
+    expect(svc.saveListWalk(undefined, key('giant'), new Map([['', giant]]))).toBeUndefined();
+
+    // Three 11 Mi-char walks: any two fit (22 Mi <= 32 Mi), storing the third evicts the LRU walk.
+    const chunk = Array.from({ length: 11 }, () => 'a'.repeat(1024 * 1024));
+    const walkA = svc.saveListWalk(undefined, key('A'), new Map([['', chunk]]));
+    const walkB = svc.saveListWalk(undefined, key('B'), new Map([['', chunk]]));
+    expect(walkA).toEqual(expect.any(String));
+    expect(walkB).toEqual(expect.any(String));
+
+    // Touch walkA so walkB becomes least recently read.
+    expect(svc.getListWalk(walkA, key('A'))?.get('')).toHaveLength(11);
+    const walkC = svc.saveListWalk(undefined, key('C'), new Map([['', chunk]]));
+    expect(walkC).toEqual(expect.any(String));
+
+    expect(svc.getListWalk(walkA, key('A'))?.get('')).toHaveLength(11);
+    expect(svc.getListWalk(walkC, key('C'))?.get('')).toHaveLength(11);
+    expect(svc.getListWalk(walkB, key('B'))).toBeUndefined();
+  });
+});
+
+describe('ObsidianService — write-gated target helpers (#194)', () => {
+  it('resolveWritableTarget rejects forbidden path targets with 0 upstream calls and resolves writable ones with 0 calls', async () => {
+    const requests: string[] = [];
+    const fetchImpl: ObsidianFetch = async (url, init) => {
+      requests.push(`${(init.method ?? 'GET').toUpperCase()} ${new URL(url).pathname}`);
+      return mockResponse('', { status: 200 });
+    };
+    const svc = new ObsidianService(
+      makeTestConfig({ readPaths: ['readme.md', 'work'], writePaths: ['work'] }),
+      fetchImpl,
+    );
+
+    await expect(
+      svc.resolveWritableTarget(ctx, { type: 'path', path: 'README.md' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: {
+        reason: 'path_forbidden',
+        path: 'README.md',
+        op: 'write',
+        subreason: 'outside_write_paths',
+      },
+    });
+    expect(requests).toEqual([]);
+
+    const allowed = { type: 'path', path: 'Work/a.md' } as const;
+    await expect(svc.resolveWritableTarget(ctx, allowed)).resolves.toBe(allowed);
+    expect(requests).toEqual([]);
+  });
+
+  it('resolveWritableTarget gates active/periodic targets after 1 GET and names resolvedFrom on denial', async () => {
+    const deniedVault = installMovingTargetVault({
+      readPaths: ['work'],
+      writePaths: ['other'],
+    });
+    await expect(
+      deniedVault.service.resolveWritableTarget(ctx, { type: 'active' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: {
+        reason: 'path_forbidden',
+        path: '(active file)',
+        op: 'write',
+        subreason: 'outside_write_paths',
+      },
+    });
+    expect(deniedVault.requests).toEqual(['GET /active/']);
+
+    const allowedVault = installMovingTargetVault({
+      readPaths: ['work'],
+      writePaths: ['work'],
+    });
+    const pinned = await allowedVault.service.resolveWritableTarget(ctx, {
+      type: 'periodic',
+      period: 'daily',
+      date: '2026-10-01',
+    });
+    expect(pinned).toEqual({
+      type: 'path',
+      path: MOVING_TARGET_NOTES.first,
+      resolvedFrom: 'daily note for 2026-10-01',
+    });
+    expect(allowedVault.requests).toEqual(['GET /periodic/daily/2026/10/01/']);
+  });
+
+  it('getWritableNoteJson gates path targets before reading and active/periodic targets in a single GET', async () => {
+    const requests: string[] = [];
+    const fetchImpl: ObsidianFetch = async (url, init) => {
+      requests.push(`${(init.method ?? 'GET').toUpperCase()} ${new URL(url).pathname}`);
+      return mockResponse('', { status: 200 });
+    };
+    const svc = new ObsidianService(
+      makeTestConfig({ readPaths: ['readme.md', 'work'], writePaths: ['work'] }),
+      fetchImpl,
+    );
+
+    await expect(
+      svc.getWritableNoteJson(ctx, { type: 'path', path: 'README.md' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: {
+        reason: 'path_forbidden',
+        path: 'README.md',
+        op: 'write',
+        subreason: 'outside_write_paths',
+      },
+    });
+    expect(requests).toEqual([]);
+
+    // Read-scope-only config still refuses unreadable path with 0 requests.
+    const readOnlyScope = new ObsidianService(makeTestConfig({ readPaths: ['work'] }), fetchImpl);
+    await expect(
+      readOnlyScope.getWritableNoteJson(ctx, { type: 'path', path: 'Private/a.md' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: {
+        reason: 'path_forbidden',
+        path: 'Private/a.md',
+        op: 'read',
+        subreason: 'outside_read_paths',
+      },
+    });
+    expect(requests).toEqual([]);
+
+    // Non-path target resolving to readable-only path fails after 1 GET naming resolvedFrom.
+    const deniedVault = installMovingTargetVault({
+      readPaths: ['work'],
+      writePaths: ['other'],
+    });
+    await expect(
+      deniedVault.service.getWritableNoteJson(ctx, { type: 'active' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: {
+        reason: 'path_forbidden',
+        path: '(active file)',
+        op: 'write',
+        subreason: 'outside_write_paths',
+      },
+    });
+    expect(deniedVault.requests).toEqual(['GET /active/']);
+
+    // In-scope non-path target fetches once and returns both note and pinned path target.
+    const allowedVault = installMovingTargetVault({
+      readPaths: ['work'],
+      writePaths: ['work'],
+    });
+    const out = await allowedVault.service.getWritableNoteJson(ctx, { type: 'active' });
+    expect(out.note.path).toBe(MOVING_TARGET_NOTES.first);
+    expect(out.pinned).toEqual({
+      type: 'path',
+      path: MOVING_TARGET_NOTES.first,
+      resolvedFrom: '(active file)',
+    });
+    expect(allowedVault.requests).toEqual(['GET /active/']);
+  });
+});
+
+describe('ObsidianService — HTTP 400 errorCode 40005 frontmatter_invalid (#195)', () => {
+  it('classifies HTTP 400 errorCode 40005 as frontmatter_invalid on patchNote and getDocumentMap', async () => {
+    servePluginVersion(pool, '5.6.0');
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    await expect(
+      service.patchNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, '"at-risk"', {
+        operation: 'replace',
+        targetType: 'frontmatter',
+        target: 'status',
+        contentType: 'json',
+        createTargetIfMissing: true,
+      }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md', reason: 'frontmatter_invalid' },
+    });
+
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'GET' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    await expect(
+      service.getDocumentMap(ctx, { type: 'path', path: 'BrokenYaml.md' }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md', reason: 'frontmatter_invalid' },
+    });
+  });
+
+  it('classifies errorCode 40005 ahead of patchRejection even when upstream wording says could not be applied', async () => {
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'POST' }).reply(400, {
+      errorCode: 40005,
+      message: 'The patch could not be applied because frontmatter failed to parse.',
+    });
+
+    await expect(
+      service.appendToNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, 'x'),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md', reason: 'frontmatter_invalid' },
+    });
+  });
+
+  it.each<[string, unknown, Record<string, string>]>([
+    [
+      'different numeric errorCode with matching message text',
+      { errorCode: 40000, message: 'Document frontmatter could not be parsed.' },
+      { 'content-type': 'application/json' },
+    ],
+    [
+      'string errorCode "40005"',
+      { errorCode: '40005', message: 'Document frontmatter could not be parsed.' },
+      { 'content-type': 'application/json' },
+    ],
+    [
+      'non-JSON plain text body',
+      'Document frontmatter could not be parsed.',
+      { 'content-type': 'text/plain' },
+    ],
+    ['malformed JSON body', '{"errorCode": 40005', { 'content-type': 'application/json' }],
+  ])('does not misfire as frontmatter_invalid on %s', async (_label, body, headers) => {
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'POST' }).reply(400, body, { headers });
+
+    const err = await service
+      .appendToNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, 'x')
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'BrokenYaml.md' },
+    });
+    expect((err as { data?: { reason?: string } }).data?.reason).toBeUndefined();
   });
 });

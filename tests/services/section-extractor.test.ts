@@ -872,6 +872,130 @@ describe('extractSection / block', () => {
     const { value } = extractSection(note(md), { type: 'block', target: 'a.b+c' });
     expect(value).toBe('paragraph ^a.b+c');
   });
+
+  it('extracts the preceding table through an isolated ^id (1 or 2 blank lines)', () => {
+    const oneBlank = ['| A | B |', '| - | - |', '| 1 | 2 |', '', '^my-table', '', 'After.'].join(
+      '\n',
+    );
+    expect(extractSection(note(oneBlank), { type: 'block', target: 'my-table' }).value).toBe(
+      ['| A | B |', '| - | - |', '| 1 | 2 |', '', '^my-table'].join('\n'),
+    );
+
+    const twoBlanks = ['| A | B |', '| - | - |', '| 1 | 2 |', '', '', '^my-table'].join('\n');
+    expect(extractSection(note(twoBlanks), { type: 'block', target: 'my-table' }).value).toBe(
+      twoBlanks,
+    );
+  });
+
+  it('extracts backtick and tilde fences with internal blank lines for an isolated ^id', () => {
+    const backtick = [
+      'Intro.',
+      '',
+      '```ts',
+      'const a = 1;',
+      '',
+      'const b = 2;',
+      '```',
+      '',
+      '^my-code',
+    ].join('\n');
+    expect(extractSection(note(backtick), { type: 'block', target: 'my-code' }).value).toBe(
+      ['```ts', 'const a = 1;', '', 'const b = 2;', '```', '', '^my-code'].join('\n'),
+    );
+
+    const tilde = ['~~~python', 'x = 1', '', 'y = 2', '~~~', '', '^my-tilde'].join('\n');
+    expect(extractSection(note(tilde), { type: 'block', target: 'my-tilde' }).value).toBe(tilde);
+  });
+
+  it('extracts a blockquote/callout containing `>` blank lines for an isolated ^id', () => {
+    const md = [
+      'Before.',
+      '',
+      '> [!note] Callout',
+      '> line one',
+      '>',
+      '> line two',
+      '',
+      '^my-callout',
+    ].join('\n');
+    expect(extractSection(note(md), { type: 'block', target: 'my-callout' }).value).toBe(
+      ['> [!note] Callout', '> line one', '>', '> line two', '', '^my-callout'].join('\n'),
+    );
+  });
+
+  it('extracts tight and loose lists and multi-line paragraphs for an isolated ^id', () => {
+    const tight = ['Before.', '', '- one', '- two', '', '^tight-list'].join('\n');
+    expect(extractSection(note(tight), { type: 'block', target: 'tight-list' }).value).toBe(
+      ['- one', '- two', '', '^tight-list'].join('\n'),
+    );
+
+    const loose = ['Before.', '', '- one', '', '- two', '', '^loose-list'].join('\n');
+    expect(extractSection(note(loose), { type: 'block', target: 'loose-list' }).value).toBe(
+      ['- one', '', '- two', '', '^loose-list'].join('\n'),
+    );
+
+    const para = ['First.', '', 'Second line 1', 'Second line 2', '', '^my-para'].join('\n');
+    expect(extractSection(note(para), { type: 'block', target: 'my-para' }).value).toBe(
+      ['Second line 1', 'Second line 2', '', '^my-para'].join('\n'),
+    );
+  });
+
+  it('preserves CRLF bytes when extracting a block through an isolated ^id', () => {
+    const md = '| A | B |\r\n| - | - |\r\n| 1 | 2 |\r\n\r\n^my-crlf\r\n\r\nAfter\r\n';
+    expect(extractSection(note(md), { type: 'block', target: 'my-crlf' }).value).toBe(
+      '| A | B |\r\n| - | - |\r\n| 1 | 2 |\r\n\r\n^my-crlf\r',
+    );
+  });
+
+  it('returns only the marker line for an isolated ^id at start of file, after frontmatter, or after a heading', () => {
+    expect(
+      extractSection(note('^start-only\n\nBody'), { type: 'block', target: 'start-only' }).value,
+    ).toBe('^start-only');
+    expect(
+      extractSection(note('---\ntitle: X\n---\n\n^after-fm-blank'), {
+        type: 'block',
+        target: 'after-fm-blank',
+      }).value,
+    ).toBe('^after-fm-blank');
+    expect(
+      extractSection(note('---\ntitle: X\n---\n^after-fm-tight'), {
+        type: 'block',
+        target: 'after-fm-tight',
+      }).value,
+    ).toBe('^after-fm-tight');
+    expect(
+      extractSection(note('---\ntitle: X\n---x\n\n^after-fm-trailing'), {
+        type: 'block',
+        target: 'after-fm-trailing',
+      }).value,
+    ).toBe('^after-fm-trailing');
+    expect(
+      extractSection(note('# ATX Heading\n\n^after-atx'), {
+        type: 'block',
+        target: 'after-atx',
+      }).value,
+    ).toBe('^after-atx');
+    expect(
+      extractSection(note('Setext Heading\n===\n\n^after-setext'), {
+        type: 'block',
+        target: 'after-setext',
+      }).value,
+    ).toBe('^after-setext');
+  });
+
+  it('does not swallow a following non-blank line after an isolated ^id', () => {
+    const md = ['| A |', '| - |', '| 1 |', '', '^my-tbl', 'Following line'].join('\n');
+    expect(extractSection(note(md), { type: 'block', target: 'my-tbl' }).value).toBe(
+      ['| A |', '| - |', '| 1 |', '', '^my-tbl'].join('\n'),
+    );
+  });
+
+  it('checks isolation on the matched line, so an earlier inline ^id beats a later isolated duplicate', () => {
+    const md = ['Earlier paragraph ^dup', '', '| A |', '| - |', '| 1 |', '', '^dup'].join('\n');
+    expect(extractSection(note(md), { type: 'block', target: 'dup' }).value).toBe(
+      'Earlier paragraph ^dup',
+    );
+  });
 });
 
 describe('extractSection / fenced code blocks', () => {
@@ -1029,6 +1153,61 @@ describe('extractSection / frontmatter', () => {
     });
     expect(value).toBe(null);
   });
+
+  it.each(['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__'])(
+    'throws NotFound for absent Object.prototype property %s',
+    (key) => {
+      expect(() =>
+        extractSection(note('body', { title: 'Hello' }), {
+          type: 'frontmatter',
+          target: key,
+        }),
+      ).toThrow(/not found/i);
+    },
+  );
+
+  it('reads own frontmatter keys literally named toString and __proto__', () => {
+    const fm = Object.create(null) as Record<string, unknown>;
+    Object.defineProperty(fm, 'toString', {
+      value: 'custom-to-string',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(fm, '__proto__', {
+      value: 'custom-proto',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+
+    expect(
+      extractSection(note('body', fm), { type: 'frontmatter', target: 'toString' }).value,
+    ).toBe('custom-to-string');
+    expect(
+      extractSection(note('body', fm), { type: 'frontmatter', target: '__proto__' }).value,
+    ).toBe('custom-proto');
+
+    const plain: Record<string, unknown> = {};
+    Object.defineProperty(plain, '__proto__', {
+      value: { nested: true },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(plain, 'toString', {
+      value: 42,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(
+      extractSection(note('body', plain), { type: 'frontmatter', target: '__proto__' }).value,
+    ).toEqual({ nested: true });
+    expect(
+      extractSection(note('body', plain), { type: 'frontmatter', target: 'toString' }).value,
+    ).toBe(42);
+  });
 });
 
 /**
@@ -1153,9 +1332,13 @@ describe('listHeadingPaths / cost', () => {
     ['one long table', (n) => `| a |\n| - |\n${fill('| x |\n', n)}`],
     ['CRLF headings', (n) => fill('## h\r\ntext\r\n\r\n', n)],
     ...NESTING_SHAPES,
-  ])('scans %s in linear time, inside the budget', async (_label, build, from) => {
-    await expectLinearCost(build, (md) => listHeadingPaths(md), from);
-  });
+  ])(
+    'scans %s in linear time, inside the budget',
+    async (_label, build, from) => {
+      await expectLinearCost(build, (md) => listHeadingPaths(md), from);
+    },
+    0,
+  );
 });
 
 /**
@@ -2002,16 +2185,20 @@ describe('sectionBody and blockKinds / cost', () => {
     ['one long table', (n) => `| a |\n| - |\n${fill('| x |\n', n)}`],
     ['CRLF list items', (n) => fill('- item\r\n', n)],
     ...NESTING_SHAPES,
-  ])('scans %s in linear time, inside the budget', async (_label, build, from) => {
-    await expectLinearCost(
-      (size) => `# T\n## A\n${build(size)}`,
-      (md) => {
-        sectionBody(md, 'T::A');
-        blockKinds(md);
-      },
-      from,
-    );
-  });
+  ])(
+    'scans %s in linear time, inside the budget',
+    async (_label, build, from) => {
+      await expectLinearCost(
+        (size) => `# T\n## A\n${build(size)}`,
+        (md) => {
+          sectionBody(md, 'T::A');
+          blockKinds(md);
+        },
+        from,
+      );
+    },
+    0,
+  );
 });
 
 /** `line(i)` for i = 0, 1, … joined until the text reaches `size` characters. */
@@ -2063,6 +2250,42 @@ describe('droppedDefinitionInReach / cost', () => {
       await expectLinearCost(
         (size) => `${root}${'::x'.repeat(size / 3)}`,
         (path) => droppedDefinitionInReach(md, { path, create: true }),
+      );
+    },
+  );
+});
+
+/**
+ * Isolated block extraction scans the lines once and lexes the body once, so
+ * its cost grows linearly across both line-break shapes and block structures.
+ */
+describe('extractSection / block / cost', () => {
+  it.each<[string, (size: number) => string, number?]>([
+    ['one long line ending in a break', (n) => `${' ^target'.repeat(n / 8)}\ny\n\n^target`, 150],
+    [
+      'line breaks throughout',
+      (n) => `${'  \r\n'.repeat(n / 4)}| a |\r\n| - |\r\n| 1 |\r\n\r\n^target`,
+    ],
+    [
+      'one long table before an isolated marker',
+      (n) => `| a |\n| - |\n${fill('| x |\n', n)}\n^target`,
+    ],
+    [
+      'fenced lines containing decoys before an isolated marker',
+      (n) => `\`\`\`\n${fill('^target\n', n)}\`\`\`\n\n^target`,
+    ],
+    [
+      'a deep blockquote before an isolated marker',
+      (n) => `${'>'.repeat(1_000)} x\n${fill('> x\n', n)}\n^target`,
+    ],
+  ])(
+    'extracts an isolated block over %s in linear time',
+    { timeout: 0 },
+    async (_label, build, from) => {
+      await expectLinearCost(
+        build,
+        (md) => extractSection(note(md), { type: 'block', target: 'target' }),
+        from,
       );
     },
   );

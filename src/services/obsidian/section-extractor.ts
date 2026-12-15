@@ -54,7 +54,7 @@ export function extractSection(note: NoteJson, section: SectionTarget): SectionE
 }
 
 function extractFrontmatterField(note: NoteJson, key: string): unknown {
-  if (!(key in note.frontmatter)) {
+  if (!Object.hasOwn(note.frontmatter, key)) {
     throw notFound(`Frontmatter key '${key}' not found in ${note.path}.`, {
       path: note.path,
       key,
@@ -756,6 +756,26 @@ function cutsOf(path: string): number[] {
 }
 
 /**
+ * True when `lines[i]` is a standalone `^blockId` marker line (not indented
+ * as code, and preceded by a blank line or starting the body). Accepts lines
+ * with or without trailing `\r`.
+ */
+function isIsolatedMarkerLine(
+  lines: readonly string[],
+  i: number,
+  bodyStart: number,
+  blockId: string,
+): boolean {
+  const line = lines[i] ?? '';
+  return (
+    i >= bodyStart &&
+    line.trim() === `^${blockId}` &&
+    !/^(?: {4}|\t)/.test(line) &&
+    (i === bodyStart || (lines[i - 1] ?? '').trim() === '')
+  );
+}
+
+/**
  * True when `blockId` is referenced in `content` by an isolated marker: a
  * `^blockId` line on its own, after a blank line (or at the body's start), so
  * the parser reads it as its own paragraph and the id names the block above.
@@ -764,18 +784,10 @@ function cutsOf(path: string): number[] {
  * indented as code is not a marker.
  */
 export function isIsolatedBlockId(content: string, blockId: string): boolean {
-  const lines = content.split('\n').map((line) => line.replace(/\r$/, ''));
+  const lines = content.split('\n');
   const bodyStart = frontmatterEndLine(content);
   const inFence = computeFenceMask(lines, bodyStart);
-  const marker = `^${blockId}`;
-  return lines.some(
-    (line, i) =>
-      i >= bodyStart &&
-      !inFence[i] &&
-      line.trim() === marker &&
-      !/^(?: {4}|\t)/.test(line) &&
-      (i === bodyStart || (lines[i - 1] ?? '').trim() === ''),
-  );
+  return lines.some((_, i) => !inFence[i] && isIsolatedMarkerLine(lines, i, bodyStart, blockId));
 }
 
 /** The `#` run opening a top-level ATX heading in a markdown fragment. */
@@ -899,20 +911,36 @@ function extractHeading(content: string, target: string): SectionExtraction {
 }
 
 /**
- * Match a block by its `^blockId` reference. Returns the line containing the
- * reference plus any preceding lines belonging to the same paragraph (until a
- * blank line or a heading line — a setext underline, an untitled heading).
+ * Match a block by its `^blockId` reference. For an inline marker, returns the
+ * matched line plus preceding lines of the same paragraph (stopping at a blank
+ * line or a heading line — a setext underline, an untitled heading). For an
+ * isolated marker (standalone `^blockId` line after a blank line), returns the
+ * immediately preceding non-`space` top-level body block through the end of the
+ * marker line — or only the marker line when no preceding body block exists
+ * (start of file / right after frontmatter) or that block is a heading.
  */
 function extractBlock(content: string, blockId: string): string {
   const lines = content.split('\n');
   const bodyStart = frontmatterEndLine(content);
   const inFence = computeFenceMask(lines, bodyStart);
-  const isHeading = headingLineMask(content, lines);
   const escaped = blockId.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
   const ref = new RegExp(`(^|\\s)\\^${escaped}\\s*$`);
-  for (let i = bodyStart; i < lines.length; i++) {
-    if (inFence[i]) continue;
-    if (ref.test(lines[i] ?? '')) {
+  let lineStart = 0;
+  let bodyStartOffset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    const lineEnd = lineStart + line.length;
+    if (i === bodyStart) bodyStartOffset = lineStart;
+    if (i >= bodyStart && !inFence[i] && ref.test(line)) {
+      if (isIsolatedMarkerLine(lines, i, bodyStart, blockId)) {
+        const { normalized, at } = pluginBody(content);
+        const prev = precedingBlock(lexBody(normalized).tokens, at, bodyStartOffset, lineStart);
+        if (prev && prev.token.type !== 'heading') {
+          return content.slice(at(prev.offset), lineEnd);
+        }
+        return line;
+      }
+      const isHeading = headingLineMask(scanHeadings(content), lines);
       let start = i;
       while (start > bodyStart) {
         const prev = lines[start - 1] ?? '';
@@ -921,8 +949,28 @@ function extractBlock(content: string, blockId: string): string {
       }
       return lines.slice(start, i + 1).join('\n');
     }
+    lineStart = lineEnd + 1;
   }
   throw notFound(`Block reference '^${blockId}' not found.`, { blockId });
+}
+
+/**
+ * The last non-`space` top-level token in `tokens` that starts at or after
+ * `bodyStartOffset` and strictly before `lineStart`, or `undefined`.
+ */
+function precedingBlock(
+  tokens: readonly TopLevelToken[],
+  at: (offset: number) => number,
+  bodyStartOffset: number,
+  lineStart: number,
+): TopLevelToken | undefined {
+  let prev: TopLevelToken | undefined;
+  for (const top of tokens) {
+    const start = at(top.offset);
+    if (start >= lineStart) break;
+    if (top.token.type !== 'space' && start >= bodyStartOffset) prev = top;
+  }
+  return prev;
 }
 
 /**
@@ -930,8 +978,7 @@ function extractBlock(content: string, blockId: string): string {
  * occupies: an ATX heading's line, or a setext heading's text lines and
  * underline.
  */
-function headingLineMask(content: string, lines: readonly string[]): boolean[] {
-  const headings = scanHeadings(content);
+function headingLineMask(headings: readonly Heading[], lines: readonly string[]): boolean[] {
   let h = 0;
   let lineStart = 0;
   return lines.map((line) => {

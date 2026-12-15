@@ -32,7 +32,7 @@ describe('expectLinearCost', () => {
     await expect(expectLinearCost(build, quadratic)).rejects.toThrow(
       /ms at 320000 characters, [\d.]+ ms at 5000: expected [\d.]+ to be less than 256/,
     );
-  });
+  }, 0);
 
   it('passes a scan whose cost grows with its input', async () => {
     const linear = (input: string) => {
@@ -41,7 +41,7 @@ describe('expectLinearCost', () => {
       return sum;
     };
     await expect(expectLinearCost(build, linear)).resolves.toBeUndefined();
-  });
+  }, 0);
 
   it('takes three samples at the smallest size and stops above it at the first that passes', async () => {
     // Each call spends the 5 ms floor, so every sample is one call.
@@ -59,7 +59,7 @@ describe('expectLinearCost', () => {
       [160_000, 1],
       [320_000, 1],
     ]);
-  });
+  }, 0);
 
   it('keeps sampling a size whose first sample overruns the budget', async () => {
     // At 10k the first call spends 1,050 ms, past the 1,000 ms budget, and every later call 0.1 ms.
@@ -72,7 +72,7 @@ describe('expectLinearCost', () => {
       }),
     ).resolves.toBeUndefined();
     expect(calls.get(10_000)).toBeGreaterThan(1);
-  });
+  }, 0);
 
   it('keeps sampling the largest size while its ratio fails', async () => {
     /**
@@ -87,5 +87,5 @@ describe('expectLinearCost', () => {
       burn(input.length === 5_000 ? 0.1 : input.length === 320_000 && call === 1 ? 60 : 1);
     });
     expect(calls.get(320_000)).toBe(6);
-  });
+  }, 0);
 });

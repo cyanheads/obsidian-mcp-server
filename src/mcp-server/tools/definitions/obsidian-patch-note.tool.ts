@@ -142,6 +142,14 @@ export const obsidianPatchNote = tool('obsidian_patch_note', {
         'Use obsidian_replace_in_note to place the content directly, or to remove or rename the repeated definition at `line`, then retry the section write.',
     },
     {
+      reason: 'frontmatter_invalid',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "The note's existing YAML frontmatter could not be parsed by the Local REST API, so the patch was refused and the file was left untouched.",
+      recovery:
+        'Repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or rewrite the note with obsidian_write_note (overwrite: true), then retry.',
+    },
+    {
       reason: 'patch_rejected',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
@@ -174,7 +182,7 @@ export const obsidianPatchNote = tool('obsidian_patch_note', {
      * Resolve once and pin the rest of the flow to a path target so the
      * pre-PATCH size probe and the PATCH itself act on the same concrete file.
      */
-    const pathTarget = await svc.resolveTarget(ctx, input.target);
+    const pathTarget = await svc.resolveWritableTarget(ctx, input.target);
     const { path } = pathTarget;
 
     const previousSizeInBytes = await svc.getSize(ctx, pathTarget);

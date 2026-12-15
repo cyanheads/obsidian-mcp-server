@@ -84,6 +84,83 @@ describe('obsidian_manage_frontmatter / get', () => {
       value: null,
     });
   });
+
+  it.each(['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__'])(
+    'treats absent Object.prototype property %s as missing on both wire surfaces',
+    async (key) => {
+      harness
+        .current()
+        .pool.intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(200, noteJson('body', { title: 'Hello' }), {
+          headers: { 'content-type': 'application/json' },
+        });
+
+      const res = await runToolContract(obsidianManageFrontmatter, {
+        operation: 'get',
+        target: { type: 'path', path: 'N.md' },
+        key,
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toEqual({
+        result: {
+          operation: 'get',
+          path: 'N.md',
+          key,
+          exists: false,
+          value: null,
+        },
+      });
+      const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain('*Exists:* false');
+      expect(text).toContain('_(absent)_');
+    },
+  );
+
+  it.each<[string, unknown, string]>([
+    ['toString', 'custom-str', 'custom-str'],
+    ['__proto__', 'custom-proto', 'custom-proto'],
+  ])(
+    'reads own frontmatter key %s back on both wire surfaces',
+    async (key, value, expectedText) => {
+      const rawJson = JSON.stringify({
+        path: 'N.md',
+        content: 'body',
+        frontmatter: Object.defineProperty({}, key, {
+          value,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        }),
+        tags: [],
+        stat: { ctime: 0, mtime: 0, size: 4 },
+      });
+      harness
+        .current()
+        .pool.intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(200, rawJson, { headers: { 'content-type': 'application/json' } });
+
+      const res = await runToolContract(obsidianManageFrontmatter, {
+        operation: 'get',
+        target: { type: 'path', path: 'N.md' },
+        key,
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toEqual({
+        result: {
+          operation: 'get',
+          path: 'N.md',
+          key,
+          exists: true,
+          value,
+        },
+      });
+      const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain('*Exists:* true');
+      expect(text).toContain(expectedText);
+    },
+  );
 });
 
 describe('obsidian_manage_frontmatter / set', () => {
@@ -393,6 +470,12 @@ describe('obsidian_manage_frontmatter delete writes to the note its read resolve
       '/periodic/weekly/2026/10/01/',
       { readPaths: ['work'] },
     ],
+    [
+      'active, OBSIDIAN_READ_PATHS + OBSIDIAN_WRITE_PATHS',
+      { type: 'active' },
+      '/active/',
+      { readPaths: ['work'], writePaths: ['work'] },
+    ],
   ])('%s', async (_label, target, route, config) => {
     const { first, second, body } = MOVING_TARGET_NOTES;
     const vault = installMovingTargetVault(config);
@@ -413,5 +496,44 @@ describe('obsidian_manage_frontmatter delete writes to the note its read resolve
     expect(vault.notes[first]).not.toContain('status: draft');
     expect(vault.notes[first]).toContain(`body of ${first}`);
     expect(vault.notes[second]).toBe(body(second));
+  });
+});
+
+describe('obsidian_manage_frontmatter / set frontmatter_invalid on HTTP 400 errorCode 40005 (#195)', () => {
+  it('surfaces frontmatter_invalid with widened declared recovery on both wire surfaces', async () => {
+    const pool = harness.current().pool;
+    pool
+      .intercept({ path: '/vault/BrokenYaml.md', method: 'HEAD' })
+      .reply(200, '', { headers: { 'content-length': '40' } });
+    servePluginVersion(pool, '5.6.0');
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    const res = await runToolContract(obsidianManageFrontmatter, {
+      operation: 'set',
+      target: { type: 'path', path: 'BrokenYaml.md' },
+      key: 'status',
+      value: 'at-risk',
+    });
+
+    expect(res.isError).toBe(true);
+    const hint = declaredRecovery('frontmatter_invalid');
+    const { error } = res.structuredContent as {
+      error: { code: number; message: string; data: Record<string, unknown> };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({
+      path: 'BrokenYaml.md',
+      reason: 'frontmatter_invalid',
+      recovery: { hint },
+    });
+    const text = markdownText(
+      res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+    );
+    expect(text).toContain(hint);
+    expect(text).not.toContain('retry the delete');
+    expect(text).not.toContain('Document frontmatter could not be parsed.');
   });
 });

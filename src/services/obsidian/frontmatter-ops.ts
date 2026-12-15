@@ -213,15 +213,21 @@ export interface TagReconcileResult {
 export type TagOperation = 'add' | 'remove';
 export type TagLocation = 'frontmatter' | 'inline' | 'both';
 
-/** A completed reconciliation, or the reason the frontmatter half refused. */
+/** A completed reconciliation, or the reason the call refused without mutating. */
 export type TagReconcileOutcome =
-  ({ ok: true } & TagReconcileResult) | { ok: false; problem: string };
+  | ({ ok: true } & TagReconcileResult)
+  | { ok: false; reason: 'invalid_tag'; invalidTags: string[]; problem: string }
+  | { ok: false; reason: 'frontmatter_invalid'; problem: string };
 
 /**
  * Add or remove tags across frontmatter (`tags:` array) and inline `#tag`
  * syntax. Inline detection skips code spans, link spans, HTML comments, math,
  * and a `#` preceded by anything but whitespace, line start, or markup such
  * as `**` or `<br>` — see `splitProtectedSegments` and `TAG_LEFT_BOUNDARY`.
+ *
+ * `add` validates every entry against Obsidian's tag grammar (`isValidTag`)
+ * before filtering or mutating any location; `remove` stays lenient so callers
+ * can strip legacy invalid entries from frontmatter.
  */
 export function reconcileTags(
   content: string,
@@ -229,8 +235,21 @@ export function reconcileTags(
   operation: TagOperation,
   location: TagLocation,
 ): TagReconcileOutcome {
-  const norm = (t: string) => t.replace(/^#+/, '').trim();
-  const wanted = tags.map(norm).filter((t) => t.length > 0);
+  let wanted: string[];
+  if (operation === 'add') {
+    const invalidTags = findInvalidTags(tags);
+    if (invalidTags.length > 0) {
+      return {
+        ok: false,
+        reason: 'invalid_tag',
+        invalidTags,
+        problem: `Invalid tag${invalidTags.length === 1 ? '' : 's'}: ${invalidTags.map((t) => JSON.stringify(t)).join(', ')}.`,
+      };
+    }
+    wanted = tags.map(normalizeAddTag);
+  } else {
+    wanted = tags.map((t) => t.replace(/^#+/, '').trim()).filter((t) => t.length > 0);
+  }
   const applied = new Set<string>();
   const skipped = new Set<string>();
 
@@ -244,7 +263,7 @@ export function reconcileTags(
      * proceeding to the inline half would tag the body on the strength of a
      * frontmatter edit that never happened (issue #124).
      */
-    if (!edit.ok) return edit;
+    if (!edit.ok) return { ok: false, reason: 'frontmatter_invalid', problem: edit.problem };
     updated = edit.content;
   }
   if (location === 'inline' || location === 'both') {
@@ -641,6 +660,43 @@ const TAG_LEFT_BOUNDARY = String.raw`(^|\s)`;
 /** Obsidian rejects a tag made only of ASCII digits (`#1984`); `#1990s` and `#١٢٣` are tags. */
 const ALL_DIGITS = /^[0-9]+$/;
 
+/** Whole-string match of one or more valid Obsidian tag characters. */
+const VALID_TAG = new RegExp(`^${TAG_CHAR}+$`, 'u');
+
+/**
+ * Whether `tag` (without a leading `#`) is a valid Obsidian tag name: one or
+ * more `TAG_CHAR` code points and not all ASCII digits. Matches the grammar
+ * Obsidian's metadata cache (1.13.7) and this module's inline reader use.
+ */
+export function isValidTag(tag: string): boolean {
+  return VALID_TAG.test(tag) && !ALL_DIGITS.test(tag);
+}
+
+/**
+ * Normalize an incoming tag for `add`: trim outer whitespace first, then strip
+ * leading `#` characters so `"# foo"` keeps its internal space and fails
+ * `isValidTag` rather than silently becoming `"foo"`.
+ */
+function normalizeAddTag(raw: string): string {
+  return raw.trim().replace(/^#+/, '');
+}
+
+/**
+ * Entries in `tags` that fail `isValidTag` after `add` normalization, returned
+ * in their raw caller form (deduplicated, preserving first-seen order).
+ */
+export function findInvalidTags(tags: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const invalid: string[] = [];
+  for (const raw of tags) {
+    if (!isValidTag(normalizeAddTag(raw)) && !seen.has(raw)) {
+      seen.add(raw);
+      invalid.push(raw);
+    }
+  }
+  return invalid;
+}
+
 /**
  * A run of tags glued end to end, `#a#b`. Obsidian reads each `#` that
  * directly follows a tag as the start of another one — `#tl#tm` is two tags,
@@ -680,15 +736,7 @@ function mutateInlineTags(
 
   if (operation === 'add') {
     const present = new Set(inlineTags(segments));
-    for (const tag of tags) {
-      if (present.has(tag)) {
-        skipped.add(tag);
-      } else {
-        applied.add(tag);
-      }
-    }
-    const additions = tags
-      .filter((t) => applied.has(t))
+    const additions = planTagChanges(tags, 'add', present, applied, skipped)
       .map((t) => `#${t}`)
       .join(' ');
     if (additions.length > 0) {

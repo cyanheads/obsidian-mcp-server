@@ -165,28 +165,38 @@ describe('obsidian_manage_tags / remove', () => {
   it.each([
     ['omitted', undefined],
     ['empty', []],
-  ])('throws tags_required (ValidationError) when tags is %s', async (_label, tags) => {
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/N.md', method: 'GET' })
-      .reply(200, noteJson('body', { tags: ['a'] }, ['a']), {
-        headers: { 'content-type': 'application/json' },
-      });
+  ])(
+    'throws tags_required (ValidationError) when tags is %s without hitting upstream',
+    async (_label, tags) => {
+      let gets = 0;
+      harness
+        .current()
+        .pool.intercept({ path: '/vault/N.md', method: 'GET' })
+        .reply(() => {
+          gets++;
+          return {
+            statusCode: 200,
+            data: noteJson('body', { tags: ['a'] }, ['a']),
+            responseOptions: { headers: { 'content-type': 'application/json' } },
+          };
+        });
 
-    await expect(
-      obsidianManageTags.handler(
-        obsidianManageTags.input.parse({
-          target: { type: 'path', path: 'N.md' },
-          operation: 'remove',
-          tags,
-        }),
-        createMockContext({ errors: obsidianManageTags.errors }),
-      ),
-    ).rejects.toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      data: { reason: 'tags_required' },
-    });
-  });
+      await expect(
+        obsidianManageTags.handler(
+          obsidianManageTags.input.parse({
+            target: { type: 'path', path: 'N.md' },
+            operation: 'remove',
+            tags,
+          }),
+          createMockContext({ errors: obsidianManageTags.errors }),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'tags_required' },
+      });
+      expect(gets).toBe(0);
+    },
+  );
 });
 
 /**
@@ -897,6 +907,12 @@ describe('obsidian_manage_tags writes to the note its read resolved', () => {
       '/periodic/weekly/2026/10/01/',
       { readPaths: ['work'] },
     ],
+    [
+      'active, OBSIDIAN_READ_PATHS + OBSIDIAN_WRITE_PATHS',
+      { type: 'active' },
+      '/active/',
+      { readPaths: ['work'], writePaths: ['work'] },
+    ],
   ])('%s', async (_label, target, route, config) => {
     const { first, second, body } = MOVING_TARGET_NOTES;
     const vault = installMovingTargetVault(config);
@@ -917,5 +933,170 @@ describe('obsidian_manage_tags writes to the note its read resolved', () => {
     expect(vault.requests.at(-1)).toBe(`GET /vault/${first}`);
     expect(vault.notes[first]).toContain('moved');
     expect(vault.notes[second]).toBe(body(second));
+  });
+});
+
+describe('obsidian_manage_tags / tag validation on add (#192)', () => {
+  const NOTE = ['---', 'tags:', '  - existing', '---', 'Body line.\n'].join('\n');
+
+  it.each<['frontmatter' | 'inline' | 'both', string, string[], string[]]>([
+    ['frontmatter', 'all-digit', ['2024'], ['2024']],
+    ['inline', 'all-digit', ['2024'], ['2024']],
+    ['both', 'all-digit', ['2024'], ['2024']],
+    ['frontmatter', 'space', ['my tag'], ['my tag']],
+    ['inline', 'comma', ['a,b'], ['a,b']],
+    ['both', 'embedded hash', ['a#b'], ['a#b']],
+    ['frontmatter', 'bare hash', ['#'], ['#']],
+    ['inline', 'whitespace only', ['   '], ['   ']],
+    ['both', 'hash with space', ['# foo'], ['# foo']],
+    ['frontmatter', 'mixed valid and invalid', ['ok', '2024', 'my tag'], ['2024', 'my tag']],
+    ['inline', 'mixed valid and invalid', ['ok', 'a,b', '#'], ['a,b', '#']],
+    ['both', 'mixed valid and invalid', ['ok', 'a#b', '   ', '# foo'], ['a#b', '   ', '# foo']],
+  ])(
+    'rejects %s (%s) with invalid_tag on both wire surfaces and issues zero requests',
+    async (location, _label, tags, expectedInvalid) => {
+      const pool = harness.current().pool;
+      let gets = 0;
+      let puts = 0;
+      pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply(() => {
+        gets++;
+        return {
+          statusCode: 200,
+          data: noteJson(NOTE, { tags: ['existing'] }, ['existing']),
+          responseOptions: { headers: { 'content-type': 'application/json' } },
+        };
+      });
+      pool.intercept({ path: '/vault/N.md', method: 'PUT' }).reply(() => {
+        puts++;
+        return { statusCode: 200, data: '' };
+      });
+
+      const res = await runToolContract(obsidianManageTags, {
+        target: { type: 'path', path: 'N.md' },
+        operation: 'add',
+        location,
+        tags,
+      });
+
+      expect(res.isError).toBe(true);
+      const error = (
+        res.structuredContent as {
+          error: {
+            code: number;
+            message: string;
+            data: { reason: string; invalidTags: string[]; recovery: { hint: string } };
+          };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('invalid_tag');
+      expect(error.data.invalidTags).toEqual(expectedInvalid);
+      expect(error.data.recovery.hint).toBe(declaredRecovery('invalid_tag'));
+
+      const text = markdownText(
+        res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+      );
+      expect(text).toContain(error.message);
+      expect(text).toContain(declaredRecovery('invalid_tag'));
+      expect(text).toContain('invalid_tag');
+      expect(puts).toBe(0);
+      expect(gets).toBe(0);
+    },
+  );
+
+  it('keeps valid tags working on add (including leading # and Unicode)', async () => {
+    const validTags = [
+      '#hash',
+      'a/b',
+      '2024x',
+      'ok-tag/sub',
+      '123/456',
+      '123-456',
+      '12_34',
+      '_tag',
+      '-tag',
+      'café',
+      '日本語',
+      '✅done',
+      '١٢٣',
+    ];
+    const expectedApplied = validTags.map((t) => t.replace(/^#+/, ''));
+    let putBody = '';
+    const pool = harness.current().pool;
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson(NOTE, { tags: ['existing'] }, ['existing']), {
+        headers: { 'content-type': 'application/json' },
+      });
+    pool.intercept({ path: '/vault/N.md', method: 'PUT' }).reply((opts) => {
+      putBody = String(opts.body ?? '');
+      return { statusCode: 200, data: '' };
+    });
+    pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply(() => ({
+      statusCode: 200,
+      data: noteJson(putBody, { tags: ['existing', ...expectedApplied] }, [
+        'existing',
+        ...expectedApplied,
+      ]),
+      responseOptions: { headers: { 'content-type': 'application/json' } },
+    }));
+
+    const res = await runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'N.md' },
+      operation: 'add',
+      location: 'frontmatter',
+      tags: validTags,
+    });
+
+    expect(res.isError).toBeFalsy();
+    const { result } = obsidianManageTags.output.parse(res.structuredContent);
+    if (result.operation !== 'add') throw new Error('expected add branch');
+    expect(result.applied).toEqual(expectedApplied);
+    expect(result.skipped).toEqual([]);
+    expect(putBody).toContain('- hash');
+    expect(putBody).toContain('- ١٢٣');
+  });
+
+  it('keeps remove lenient on legacy invalid tags (2024, my tag, a,b)', async () => {
+    const legacy = [
+      '---',
+      'tags:',
+      "  - '2024'",
+      '  - my tag',
+      '  - a,b',
+      '  - keep',
+      '---',
+      'Body\n',
+    ].join('\n');
+    const after = ['---', 'tags:', '  - keep', '---', 'Body\n'].join('\n');
+    let putBody = '';
+    const pool = harness.current().pool;
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson(legacy, { tags: ['2024', 'my tag', 'a,b', 'keep'] }, ['keep']), {
+        headers: { 'content-type': 'application/json' },
+      });
+    pool.intercept({ path: '/vault/N.md', method: 'PUT' }).reply((opts) => {
+      putBody = String(opts.body ?? '');
+      return { statusCode: 200, data: '' };
+    });
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson(after, { tags: ['keep'] }, ['keep']), {
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const res = await runToolContract(obsidianManageTags, {
+      target: { type: 'path', path: 'N.md' },
+      operation: 'remove',
+      location: 'frontmatter',
+      tags: ['2024', 'my tag', 'a,b'],
+    });
+
+    expect(res.isError).toBeFalsy();
+    expect(putBody).toBe(after);
+    const { result } = obsidianManageTags.output.parse(res.structuredContent);
+    if (result.operation !== 'remove') throw new Error('expected remove branch');
+    expect(result.applied).toEqual(['2024', 'my tag', 'a,b']);
   });
 });

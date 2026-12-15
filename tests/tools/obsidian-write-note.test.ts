@@ -687,3 +687,40 @@ describe('obsidian_write_note / format()', () => {
     expect(text).toMatch(/Created:\*?\s*false/);
   });
 });
+
+describe('obsidian_write_note / frontmatter_invalid on upstream HTTP 400 errorCode 40005 (#195)', () => {
+  it('surfaces frontmatter_invalid with declared recovery on section replace', async () => {
+    const pool = harness.current().pool;
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'HEAD' }).reply(200, '', cl(40));
+    servePluginVersion(pool, '5.6.0');
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    const res = await runToolContract(obsidianWriteNote, {
+      target: { type: 'path', path: 'BrokenYaml.md' },
+      section: { type: 'frontmatter', target: 'status' },
+      content: '"at-risk"',
+      contentType: 'json',
+    });
+
+    expect(res.isError).toBe(true);
+    const declared = obsidianWriteNote.errors?.find((e) => e.reason === 'frontmatter_invalid');
+    expect(declared).toBeDefined();
+    const { error } = res.structuredContent as {
+      error: { code: number; message: string; data: Record<string, unknown> };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({
+      path: 'BrokenYaml.md',
+      reason: 'frontmatter_invalid',
+      recovery: { hint: declared!.recovery },
+    });
+    const text = markdownText(
+      res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+    );
+    expect(text).toContain(declared!.recovery);
+    expect(text).not.toContain('Document frontmatter could not be parsed.');
+  });
+});

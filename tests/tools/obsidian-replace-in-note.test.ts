@@ -694,6 +694,12 @@ describe('obsidian_replace_in_note writes to the note its read resolved', () => 
       '/periodic/weekly/2026/10/01/',
       { readPaths: ['work'] },
     ],
+    [
+      'active, OBSIDIAN_READ_PATHS + OBSIDIAN_WRITE_PATHS',
+      { type: 'active' },
+      '/active/',
+      { readPaths: ['work'], writePaths: ['work'] },
+    ],
   ])('%s', async (_label, target, route, config) => {
     const { first, second, body } = MOVING_TARGET_NOTES;
     const vault = installMovingTargetVault(config);

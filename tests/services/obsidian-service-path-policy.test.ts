@@ -40,6 +40,7 @@ import {
   makeTestConfig,
   mockResponse,
   NON_PATH_TARGETS,
+  noteJson,
   rejectionOf,
   type VaultNote,
 } from '../helpers.js';
@@ -236,9 +237,12 @@ describe('case-fallback probe inherits the listFiles filter', () => {
         });
       }
       if (planExists && path === '/vault/Work/plan.md') {
-        return mockResponse('# Plan', {
+        return mockResponse(JSON.stringify(noteJson('Work/plan.md', '# Plan')), {
           status: 200,
-          headers: { 'content-type': 'text/markdown' },
+          headers: {
+            'content-type': 'application/json',
+            'content-disposition': 'attachment; filename="plan.md"',
+          },
         });
       }
       return mockResponse(JSON.stringify({ message: 'Not Found', errorCode: 40400 }), {

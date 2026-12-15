@@ -173,6 +173,24 @@ describe('#throwForStatus / upstream text never reaches the client', () => {
     expectContained(err, /x\.md/);
   });
 
+  it('contains the upstream body on the frontmatter_invalid 400 (errorCode 40005) branch', async () => {
+    const err = await throwsMcpError(() =>
+      replyToAppend(400, {
+        errorCode: 40005,
+        message: `Document frontmatter could not be parsed: ${LEAK.noteBody} (while processing ${LEAK.notePath} at ${LEAK.fsPath})`,
+      }),
+    );
+
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.data).toEqual({ path: 'x.md', reason: 'frontmatter_invalid' });
+    expectContained(err, /frontmatter.*x\.md/i);
+    expect(JSON.stringify(clientSurface(err))).not.toContain('40005');
+    expect(JSON.stringify(clientSurface(err))).not.toContain('Document frontmatter');
+    expect(err.cause).toBeInstanceOf(Error);
+    expect((err.cause as Error).message).toContain('Document frontmatter');
+    expect((err.cause as Error).message).toContain('https://obsidian.test/vault/x.md');
+  });
+
   it('contains the upstream body on the content_preexists 400 branch', async () => {
     const err = await throwsMcpError(() =>
       replyToAppend(400, {

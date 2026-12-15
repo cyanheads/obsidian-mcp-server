@@ -57,6 +57,14 @@ export const obsidianVaultNote = resource('obsidian://vault/{+path}', {
       recovery:
         'Call obsidian_list_notes with this path to list the folder, then request the URI of one of the files it returns.',
     },
+    {
+      reason: 'path_traversal',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The path contains a `.` or `..` segment, which is rejected to prevent vault escape.',
+      recovery:
+        'Supply a vault-relative path with no `.` or `..` segments, e.g. "Projects/Note.md". Use obsidian_list_notes to browse the vault.',
+    },
   ],
 
   async handler(params, ctx) {

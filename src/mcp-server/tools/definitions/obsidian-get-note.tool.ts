@@ -16,7 +16,11 @@ import {
 } from '@/services/obsidian/section-extractor.js';
 import { inlineCode } from './_shared/markdown.js';
 import { SectionSchema, TargetSchema } from './_shared/schemas.js';
-import { discloseCaseSubstitution, withCaseFallback } from './_shared/suggest-paths.js';
+import {
+  discloseCaseSubstitution,
+  findCaseVariants,
+  withCaseFallback,
+} from './_shared/suggest-paths.js';
 
 const StatSchema = z.object({
   ctime: z.number().describe('Created time, ms since epoch.'),
@@ -205,6 +209,14 @@ export const obsidianGetNote = tool('obsidian_get_note', {
         "Pass an explicit path target — the requested period is disabled in the operator's Periodic Notes plugin.",
     },
     {
+      reason: 'frontmatter_invalid',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: '`format` is `"document-map"` and the note\'s YAML frontmatter could not be parsed by the Local REST API.',
+      recovery:
+        'Read the raw note with obsidian_get_note (format "content") and repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or obsidian_write_note (overwrite: true).',
+    },
+    {
       reason: 'section_missing',
       code: JsonRpcErrorCode.NotFound,
       when: '`format` was `"section"` and the named heading, block reference, or frontmatter field does not exist in the resolved note.',
@@ -234,21 +246,32 @@ export const obsidianGetNote = tool('obsidian_get_note', {
     const { target } = input;
 
     if (input.format === 'content') {
-      if (target.type === 'path') {
-        const fallback = await withCaseFallback(ctx, svc, target, (t) =>
-          svc.getNoteContent(ctx, t),
-        );
+      if (target.type !== 'path' || /\.md$/i.test(target.path)) {
+        const fallback = await withCaseFallback(ctx, svc, target, (t) => svc.getNoteJson(ctx, t));
         discloseCaseSubstitution(ctx, fallback, 'read');
+        const note = fallback.result;
         return {
-          result: {
-            format: 'content' as const,
-            path: fallback.resolvedPath ?? target.path,
-            content: fallback.result,
-          },
+          result: { format: 'content' as const, path: note.path, content: note.content },
         };
       }
-      const note = await svc.getNoteJson(ctx, target);
-      return { result: { format: 'content' as const, path: note.path, content: note.content } };
+      let fallback = await withCaseFallback(ctx, svc, target, (t) => svc.getNoteContent(ctx, t));
+      if (fallback.requestedPath === undefined) {
+        const { exact, variants } = await findCaseVariants(ctx, svc, target.path, {
+          bestEffort: true,
+        });
+        const sole = !exact && variants.length === 1 ? variants[0] : undefined;
+        if (sole !== undefined) {
+          fallback = { result: fallback.result, resolvedPath: sole, requestedPath: target.path };
+        }
+      }
+      discloseCaseSubstitution(ctx, fallback, 'read');
+      return {
+        result: {
+          format: 'content' as const,
+          path: fallback.resolvedPath ?? target.path,
+          content: fallback.result,
+        },
+      };
     }
 
     if (input.format === 'full') {

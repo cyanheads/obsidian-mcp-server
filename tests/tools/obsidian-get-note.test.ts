@@ -23,14 +23,18 @@ import {
 const harness = setupHarness();
 
 describe('obsidian_get_note / format: content', () => {
-  it('returns content via /vault/{path} with text/markdown accept', async () => {
+  it('returns content via /vault/{path} with note+json accept for .md paths', async () => {
     let accept: string | undefined;
     harness
       .current()
       .pool.intercept({ path: '/vault/Note.md', method: 'GET' })
       .reply((opts) => {
         accept = opts.headers.Accept ?? opts.headers.accept;
-        return { statusCode: 200, data: '# title\n\nbody' };
+        return {
+          statusCode: 200,
+          data: noteJson('Note.md', '# title\n\nbody'),
+          responseOptions: { headers: { 'content-type': 'application/json' } },
+        };
       });
 
     const input = obsidianGetNote.input.parse({
@@ -41,7 +45,7 @@ describe('obsidian_get_note / format: content', () => {
       input,
       createMockContext({ errors: obsidianGetNote.errors }),
     );
-    expect(accept).toBe('text/markdown');
+    expect(accept).toBe('application/vnd.olrapi.note+json');
     expect(out.result).toEqual({
       format: 'content',
       path: 'Note.md',
@@ -49,31 +53,42 @@ describe('obsidian_get_note / format: content', () => {
     });
   });
 
-  it('falls back to NoteJson for active targets to resolve the path', async () => {
-    harness
-      .current()
-      .pool.intercept({ path: '/active/', method: 'GET' })
-      .reply(
-        200,
-        {
-          path: 'today.md',
-          content: 'daily body',
-          frontmatter: {},
-          tags: [],
-          stat: { ctime: 0, mtime: 0, size: 0 },
-        },
-        { headers: { 'content-type': 'application/json' } },
-      );
+  it('falls back to NoteJson for active and periodic targets to resolve the path', async () => {
+    const { pool } = harness.current();
+    pool
+      .intercept({ path: '/active/', method: 'GET' })
+      .reply(200, noteJson('today.md', 'daily body'), {
+        headers: { 'content-type': 'application/json' },
+      });
 
-    const input = obsidianGetNote.input.parse({
-      format: 'content',
-      target: { type: 'active' },
-    });
-    const out = await obsidianGetNote.handler(
-      input,
+    const activeOut = await obsidianGetNote.handler(
+      obsidianGetNote.input.parse({ format: 'content', target: { type: 'active' } }),
       createMockContext({ errors: obsidianGetNote.errors }),
     );
-    expect(out.result).toEqual({ format: 'content', path: 'today.md', content: 'daily body' });
+    expect(activeOut.result).toEqual({
+      format: 'content',
+      path: 'today.md',
+      content: 'daily body',
+    });
+
+    pool
+      .intercept({ path: '/periodic/daily/2026/10/01/', method: 'GET' })
+      .reply(200, noteJson('Daily/2026-10-01.md', 'periodic body'), {
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const periodicOut = await obsidianGetNote.handler(
+      obsidianGetNote.input.parse({
+        format: 'content',
+        target: { type: 'periodic', period: 'daily', date: '2026-10-01' },
+      }),
+      createMockContext({ errors: obsidianGetNote.errors }),
+    );
+    expect(periodicOut.result).toEqual({
+      format: 'content',
+      path: 'Daily/2026-10-01.md',
+      content: 'periodic body',
+    });
   });
 });
 
@@ -113,6 +128,23 @@ describe('obsidian_get_note / path names a folder', () => {
         path: 'Inbox',
         recovery: { hint: expect.stringContaining('obsidian_list_notes') },
       },
+    });
+  });
+
+  it('format content rejects a .md-named folder with path_is_directory', async () => {
+    harness
+      .current()
+      .pool.intercept({ path: '/vault/Archive.md', method: 'GET' })
+      .reply(200, listing, asFolder);
+
+    expect(
+      await contractErrorOf(obsidianGetNote, {
+        format: 'content',
+        target: { type: 'path', path: 'Archive.md' },
+      }),
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'path_is_directory', path: 'Archive.md' },
     });
   });
 
@@ -494,6 +526,121 @@ describe('obsidian_get_note / format: section', () => {
     expect(text).toContain('format "document-map"');
     expect(text).toContain('reason section_missing');
   });
+
+  it.each(['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__'])(
+    'returns section_missing on both wire surfaces for absent prototype property %s',
+    async (key) => {
+      harness
+        .current()
+        .pool.intercept({ path: '/vault/Note.md', method: 'GET' })
+        .reply(
+          200,
+          {
+            path: 'Note.md',
+            content: 'body',
+            frontmatter: { title: 'Hello' },
+            tags: [],
+            stat: { ctime: 0, mtime: 0, size: 4 },
+          },
+          { headers: { 'content-type': 'application/json' } },
+        );
+
+      const res = await runToolContract(obsidianGetNote, {
+        format: 'section',
+        target: { type: 'path', path: 'Note.md' },
+        section: { type: 'frontmatter', target: key },
+      });
+
+      expect(res.isError).toBe(true);
+      const error = (
+        res.structuredContent as {
+          error: { code: number; data: { reason: string; path: string; section: unknown } };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.data).toMatchObject({
+        reason: 'section_missing',
+        path: 'Note.md',
+        section: { type: 'frontmatter', target: key },
+      });
+      const text = markdownText(
+        res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+      );
+      expect(text).toContain(`Frontmatter key '${key}' not found`);
+      expect(text).toContain('reason section_missing');
+    },
+  );
+
+  it.each<[string, unknown, string]>([
+    ['toString', 'own-string', 'own-string'],
+    ['__proto__', 'own-proto', 'own-proto'],
+  ])(
+    'reads own frontmatter key %s back on both wire surfaces',
+    async (key, value, expectedText) => {
+      const rawJson = JSON.stringify({
+        path: 'Note.md',
+        content: 'body',
+        frontmatter: Object.defineProperty({}, key, {
+          value,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        }),
+        tags: [],
+        stat: { ctime: 0, mtime: 0, size: 4 },
+      });
+      harness
+        .current()
+        .pool.intercept({ path: '/vault/Note.md', method: 'GET' })
+        .reply(200, rawJson, { headers: { 'content-type': 'application/json' } });
+
+      const res = await runToolContract(obsidianGetNote, {
+        format: 'section',
+        target: { type: 'path', path: 'Note.md' },
+        section: { type: 'frontmatter', target: key },
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toEqual({
+        result: {
+          format: 'section',
+          path: 'Note.md',
+          section: { type: 'frontmatter', target: key },
+          valueJson: value,
+        },
+      });
+      const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(text).toContain(expectedText);
+    },
+  );
+
+  it('extracts a full table block through its isolated ^id on both wire surfaces', async () => {
+    const tableBlock = ['| A | B |', '| - | - |', '| 1 | 2 |', '', '^my-table'].join('\n');
+    const md = `# Heading\n\n${tableBlock}\n\nTrailing paragraph.`;
+    harness
+      .current()
+      .pool.intercept({ path: '/vault/Note.md', method: 'GET' })
+      .reply(200, noteJson('Note.md', md), { headers: { 'content-type': 'application/json' } });
+
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'section',
+      target: { type: 'path', path: 'Note.md' },
+      section: { type: 'block', target: 'my-table' },
+    });
+
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toEqual({
+      result: {
+        format: 'section',
+        path: 'Note.md',
+        section: { type: 'block', target: 'my-table' },
+        valueText: tableBlock,
+      },
+    });
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    expect(text).toContain(tableBlock);
+    expect(text).not.toContain('Trailing paragraph.');
+  });
 });
 
 describe('obsidian_get_note / section heading resolution', () => {
@@ -831,19 +978,25 @@ describe('obsidian_get_note / section heading resolution', () => {
 });
 
 describe('obsidian_get_note / case-insensitive fallback', () => {
-  it('resolves a case-mismatch path and echoes the canonical name (content)', async () => {
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/Notes/MyNote.md', method: 'GET' })
-      .reply(404, { message: 'absent' });
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/Notes/', method: 'GET' })
-      .reply(200, { files: ['mynote.md'] });
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/Notes/mynote.md', method: 'GET' })
-      .reply(200, '# canonical body');
+  it('resolves a case-mismatch .md path in 3 requests and echoes the canonical name (content)', async () => {
+    const requests: Array<{ accept: string | undefined; path: string }> = [];
+    const { pool } = harness.current();
+    pool.intercept({ path: '/vault/Notes/MyNote.md', method: 'GET' }).reply((opts) => {
+      requests.push({ accept: opts.headers.Accept ?? opts.headers.accept, path: opts.path });
+      return { statusCode: 404, data: { message: 'absent' } };
+    });
+    pool.intercept({ path: '/vault/Notes/', method: 'GET' }).reply((opts) => {
+      requests.push({ accept: opts.headers.Accept ?? opts.headers.accept, path: opts.path });
+      return { statusCode: 200, data: { files: ['mynote.md'] } };
+    });
+    pool.intercept({ path: '/vault/Notes/mynote.md', method: 'GET' }).reply((opts) => {
+      requests.push({ accept: opts.headers.Accept ?? opts.headers.accept, path: opts.path });
+      return {
+        statusCode: 200,
+        data: noteJson('Notes/mynote.md', '# canonical body'),
+        responseOptions: { headers: { 'content-type': 'application/json' } },
+      };
+    });
 
     const input = obsidianGetNote.input.parse({
       format: 'content',
@@ -856,6 +1009,11 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
     if (out.result.format !== 'content') throw new Error('expected content branch');
     expect(out.result.path).toBe('Notes/mynote.md');
     expect(out.result.content).toBe('# canonical body');
+    expect(requests).toEqual([
+      { accept: 'application/vnd.olrapi.note+json', path: '/vault/Notes/MyNote.md' },
+      { accept: undefined, path: '/vault/Notes/' },
+      { accept: 'application/vnd.olrapi.note+json', path: '/vault/Notes/mynote.md' },
+    ]);
   });
 
   const REQUESTED = 'Notes/MyNote.md';
@@ -890,15 +1048,7 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
   }
 
   it.each([
-    [
-      'content',
-      {},
-      () =>
-        harness
-          .current()
-          .pool.intercept({ path: `/vault/${CANONICAL}`, method: 'GET' })
-          .reply(200, 'body'),
-    ],
+    ['content', {}, serveCanonicalNote('body')],
     ['full', {}, serveCanonicalNote('body')],
     [
       'document-map',
@@ -1020,29 +1170,214 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
     expect(res.structuredContent).not.toHaveProperty('requestedPath');
     expect(textOf(res)).not.toContain('requestedPath');
   });
+
+  it('reads an exact .md path in 1 note+json request with no listFiles, requestedPath, or notice', async () => {
+    const requests: Array<{ accept: string | undefined; path: string }> = [];
+    const { pool } = harness.current();
+    pool.intercept({ path: '/vault/README.md', method: 'GET' }).reply((opts) => {
+      requests.push({
+        accept: opts.headers.Accept ?? opts.headers.accept,
+        path: opts.path,
+      });
+      return {
+        statusCode: 200,
+        data: noteJson('README.md', '# Hello\n\nBody.'),
+        responseOptions: asJson,
+      };
+    });
+
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'content',
+      target: { type: 'path', path: 'README.md' },
+    });
+
+    expect(res.isError).toBeFalsy();
+    expect(requests).toEqual([
+      { accept: 'application/vnd.olrapi.note+json', path: '/vault/README.md' },
+    ]);
+    expect(res.structuredContent).toEqual({
+      result: { format: 'content', path: 'README.md', content: '# Hello\n\nBody.' },
+    });
+    expect(res.structuredContent).not.toHaveProperty('requestedPath');
+    expect(res.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('reads an exact non-.md path via text/markdown + findCaseVariants (2 requests) with no notice', async () => {
+    const requests: Array<{ accept: string | undefined; path: string }> = [];
+    const { pool } = harness.current();
+    pool.intercept({ path: '/vault/Data.json', method: 'GET' }).reply((opts) => {
+      requests.push({ accept: opts.headers.Accept ?? opts.headers.accept, path: opts.path });
+      return { statusCode: 200, data: '{"ok":true}' };
+    });
+    pool.intercept({ path: '/vault/', method: 'GET' }).reply((opts) => {
+      requests.push({ accept: opts.headers.Accept ?? opts.headers.accept, path: opts.path });
+      return {
+        statusCode: 200,
+        data: { files: ['Data.json', 'README.md'] },
+        responseOptions: asJson,
+      };
+    });
+
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'content',
+      target: { type: 'path', path: 'Data.json' },
+    });
+
+    expect(res.isError).toBeFalsy();
+    expect(requests).toEqual([
+      { accept: 'text/markdown', path: '/vault/Data.json' },
+      { accept: undefined, path: '/vault/' },
+    ]);
+    expect(res.structuredContent).toEqual({
+      result: { format: 'content', path: 'Data.json', content: '{"ok":true}' },
+    });
+    expect(res.structuredContent).not.toHaveProperty('requestedPath');
+    expect(res.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('discloses case substitution when a non-.md text/markdown read case-folds to 200 (2 requests)', async () => {
+    const requests: Array<{ accept: string | undefined; path: string }> = [];
+    const { pool } = harness.current();
+    pool.intercept({ path: '/vault/data.json', method: 'GET' }).reply((opts) => {
+      requests.push({ accept: opts.headers.Accept ?? opts.headers.accept, path: opts.path });
+      return { statusCode: 200, data: '{"ok":true}' };
+    });
+    pool.intercept({ path: '/vault/', method: 'GET' }).reply((opts) => {
+      requests.push({ accept: opts.headers.Accept ?? opts.headers.accept, path: opts.path });
+      return {
+        statusCode: 200,
+        data: { files: ['Data.json', 'README.md'] },
+        responseOptions: asJson,
+      };
+    });
+
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'content',
+      target: { type: 'path', path: 'data.json' },
+    });
+
+    const expectedNotice =
+      '`data.json` has no exact match; read `Data.json`, the one file in that folder whose name matches it ignoring case. Write and delete tools match paths exactly — pass them `Data.json`.';
+    expect(res.isError).toBeFalsy();
+    expect(requests).toEqual([
+      { accept: 'text/markdown', path: '/vault/data.json' },
+      { accept: undefined, path: '/vault/' },
+    ]);
+    expect(res.structuredContent).toEqual({
+      result: { format: 'content', path: 'Data.json', content: '{"ok":true}' },
+      requestedPath: 'data.json',
+      notice: expectedNotice,
+    });
+    expect(markdownText((res.content.at(-1) as { text: string }).text)).toBe(
+      `requestedPath: data.json\n${expectedNotice.replaceAll('`', '')}`,
+    );
+  });
+
+  it.each([
+    ['unindexed non-.md absent from listing', 200, { files: ['other.md'] }],
+    ['non-.md whose parent listing fails with 404', 404, { message: 'missing' }],
+  ])(
+    'keeps primary content intact without a false notice for %s',
+    async (_label, listStatus, listBody) => {
+      const { pool } = harness.current();
+      pool
+        .intercept({ path: '/vault/.obsidian/app.json', method: 'GET' })
+        .reply(200, '{"theme":"moonstone"}');
+      pool
+        .intercept({ path: '/vault/.obsidian/', method: 'GET' })
+        .reply(listStatus, listBody, asJson);
+
+      const res = await runToolContract(obsidianGetNote, {
+        format: 'content',
+        target: { type: 'path', path: '.obsidian/app.json' },
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toEqual({
+        result: {
+          format: 'content',
+          path: '.obsidian/app.json',
+          content: '{"theme":"moonstone"}',
+        },
+      });
+      expect(res.structuredContent).not.toHaveProperty('requestedPath');
+      expect(res.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+
+  it('resolves a 404 non-.md case mismatch in 3 requests without a duplicate listFiles call', async () => {
+    const requests: string[] = [];
+    const { pool } = harness.current();
+    pool.intercept({ path: '/vault/board.canvas', method: 'GET' }).reply((opts) => {
+      requests.push(opts.path);
+      return { statusCode: 404, data: { message: 'absent' } };
+    });
+    pool.intercept({ path: '/vault/', method: 'GET' }).reply((opts) => {
+      requests.push(opts.path);
+      return { statusCode: 200, data: { files: ['Board.canvas'] }, responseOptions: asJson };
+    });
+    pool.intercept({ path: '/vault/Board.canvas', method: 'GET' }).reply((opts) => {
+      requests.push(opts.path);
+      return { statusCode: 200, data: '{"nodes":[]}' };
+    });
+
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'content',
+      target: { type: 'path', path: 'board.canvas' },
+    });
+
+    expect(res.isError).toBeFalsy();
+    expect(requests).toEqual(['/vault/board.canvas', '/vault/', '/vault/Board.canvas']);
+    expect(res.structuredContent).toMatchObject({
+      result: { format: 'content', path: 'Board.canvas', content: '{"nodes":[]}' },
+      requestedPath: 'board.canvas',
+    });
+  });
 });
 
 describe('obsidian_get_note / not-found suggestions', () => {
-  it('enriches NotFound with `did you mean` candidates from the parent dir', async () => {
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/Notes/Missing.md', method: 'GET' })
+  it('enriches NotFound with `did you mean` candidates from the parent dir (.md and non-.md)', async () => {
+    const { pool } = harness.current();
+    pool
+      .intercept({ path: '/vault/Notes/Missing.md', method: 'GET' })
       .reply(404, { message: 'absent' });
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/Notes/', method: 'GET' })
+    pool
+      .intercept({ path: '/vault/Notes/', method: 'GET' })
       .reply(200, { files: ['Missing', 'other.md'] });
 
-    const input = obsidianGetNote.input.parse({
-      format: 'content',
-      target: { type: 'path', path: 'Notes/Missing.md' },
-    });
     await expect(
-      obsidianGetNote.handler(input, createMockContext({ errors: obsidianGetNote.errors })),
+      obsidianGetNote.handler(
+        obsidianGetNote.input.parse({
+          format: 'content',
+          target: { type: 'path', path: 'Notes/Missing.md' },
+        }),
+        createMockContext({ errors: obsidianGetNote.errors }),
+      ),
     ).rejects.toMatchObject({
       code: JsonRpcErrorCode.NotFound,
       message: expect.stringContaining('Did you mean: "Notes/Missing"?'),
       data: { suggestions: ['Notes/Missing'] },
+    });
+
+    pool
+      .intercept({ path: '/vault/Notes/Missing', method: 'GET' })
+      .reply(404, { message: 'absent' });
+    pool
+      .intercept({ path: '/vault/Notes/', method: 'GET' })
+      .reply(200, { files: ['Missing.md', 'other.md'] });
+
+    await expect(
+      obsidianGetNote.handler(
+        obsidianGetNote.input.parse({
+          format: 'content',
+          target: { type: 'path', path: 'Notes/Missing' },
+        }),
+        createMockContext({ errors: obsidianGetNote.errors }),
+      ),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: expect.stringContaining('Did you mean: "Notes/Missing.md"?'),
+      data: { suggestions: ['Notes/Missing.md'] },
     });
   });
 });
@@ -1410,7 +1745,9 @@ describe('obsidian_get_note / includeLinks', () => {
     harness
       .current()
       .pool.intercept({ path: '/vault/Note.md', method: 'GET' })
-      .reply(200, '[[Other]]');
+      .reply(200, noteJson('Note.md', '[[Other]]'), {
+        headers: { 'content-type': 'application/json' },
+      });
 
     const input = obsidianGetNote.input.parse({
       format: 'content',
@@ -1989,4 +2326,80 @@ describe('obsidian_get_note / the raw body under its content[] label', () => {
     );
     expectLabelOverBody((res.content[0] as { text: string }).text, '**Value:**', value);
   });
+});
+
+describe('obsidian_get_note / frontmatter_invalid on document-map HTTP 400 errorCode 40005 (#195)', () => {
+  it('surfaces frontmatter_invalid with declared recovery on both wire surfaces', async () => {
+    const pool = harness.current().pool;
+    servePluginVersion(pool, '5.6.0');
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'GET' }).reply(400, {
+      errorCode: 40005,
+      message: 'Document frontmatter could not be parsed.',
+    });
+
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'document-map',
+      target: { type: 'path', path: 'BrokenYaml.md' },
+    });
+
+    expect(res.isError).toBe(true);
+    const declared = obsidianGetNote.errors?.find((e) => e.reason === 'frontmatter_invalid');
+    expect(declared).toBeDefined();
+    const { error } = res.structuredContent as {
+      error: { code: number; message: string; data: Record<string, unknown> };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({
+      path: 'BrokenYaml.md',
+      reason: 'frontmatter_invalid',
+      recovery: { hint: declared!.recovery },
+    });
+    const text = markdownText(
+      res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+    );
+    expect(text).toContain(declared!.recovery);
+    expect(text).not.toContain('Document frontmatter could not be parsed.');
+  });
+});
+
+describe('obsidian_get_note / non-markdown post-200 findCaseVariants stays single-attempt (#193)', () => {
+  it.each([
+    ['HTTP 500', 500, {}],
+    ['HTTP 429', 429, { 'retry-after': '1' }],
+  ])(
+    'returns the 200 non-markdown content without retrying when the secondary folder listing returns %s',
+    async (_label, status, extraHeaders) => {
+      let listAttempts = 0;
+      const pool = harness.current().pool;
+      pool.intercept({ path: '/vault/data.json', method: 'GET' }).reply(200, '{"ok":true}\n', {
+        headers: {
+          'content-type': 'text/markdown',
+          'content-disposition': 'attachment; filename="data.json"',
+        },
+      });
+      for (let i = 0; i < 4; i++) {
+        pool.intercept({ path: '/vault/', method: 'GET' }).reply(() => {
+          listAttempts++;
+          return {
+            statusCode: status,
+            data: JSON.stringify({ message: 'busy' }),
+            responseOptions: {
+              headers: { 'content-type': 'application/json', ...extraHeaders },
+            },
+          };
+        });
+      }
+
+      const res = await runToolContract(obsidianGetNote, {
+        format: 'content',
+        target: { type: 'path', path: 'data.json' },
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(listAttempts).toBe(1);
+      expect(res.structuredContent).toEqual({
+        result: { format: 'content', path: 'data.json', content: '{"ok":true}\n' },
+      });
+    },
+  );
 });

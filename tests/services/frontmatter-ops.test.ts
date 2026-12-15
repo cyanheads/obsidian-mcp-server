@@ -9,7 +9,9 @@ import { describe, expect, it } from 'vitest';
 import {
   deleteFrontmatterKey,
   type FrontmatterEdit,
+  findInvalidTags,
   frontmatterParseError,
+  isValidTag,
   listTagsFromContent,
   reconcileTags,
   splice,
@@ -2314,5 +2316,236 @@ describe('frontmatter edits preserve compact flow collections (#183)', () => {
         'body',
       ].join('\n'),
     );
+  });
+});
+
+describe('reconcileTags / tag validation on add (#192)', () => {
+  const BASE_NOTE = ['---', 'tags:', '  - existing', '---', 'Body line.\n'].join('\n');
+
+  /** Characterization: existing valid transformations stay intact. */
+  it.each<[string, string[], string[]]>([
+    ['strips leading # on valid tag', ['#hash'], ['hash']],
+    ['strips multiple leading # on valid tag', ['###hash'], ['hash']],
+    ['deduplicates repeated valid tags', ['alpha', '#alpha'], ['alpha']],
+    ['preserves case on valid tags', ['Project/Sub'], ['Project/Sub']],
+    [
+      'accepts full valid Obsidian tag set',
+      [
+        '#hash',
+        'a/b',
+        '2024x',
+        'ok-tag/sub',
+        '123/456',
+        '123-456',
+        '12_34',
+        '_tag',
+        '-tag',
+        'café',
+        '日本語',
+        '✅done',
+        '١٢٣',
+      ],
+      [
+        'hash',
+        'a/b',
+        '2024x',
+        'ok-tag/sub',
+        '123/456',
+        '123-456',
+        '12_34',
+        '_tag',
+        '-tag',
+        'café',
+        '日本語',
+        '✅done',
+        '١٢٣',
+      ],
+    ],
+  ])('add preserves valid tag handling: %s', (_label, inputTags, expectedApplied) => {
+    for (const location of ['frontmatter', 'inline', 'both'] as const) {
+      const r = reconcile(BASE_NOTE, inputTags, 'add', location);
+      expect(r.applied).toEqual(expectedApplied);
+    }
+  });
+
+  /** Characterization: remove remains lenient on legacy invalid tags. */
+  it('remove stays lenient on invalid tag names in frontmatter, inline, and both', () => {
+    const legacy = [
+      '---',
+      'tags:',
+      "  - '2024'",
+      '  - my tag',
+      '  - a,b',
+      '  - keep',
+      '---',
+      'Body #2024 end\n',
+    ].join('\n');
+
+    const fm = reconcile(legacy, ['2024', 'my tag', 'a,b'], 'remove', 'frontmatter');
+    expect(fm.applied).toEqual(['2024', 'my tag', 'a,b']);
+    expect(readFrontmatter(fm.content).tags).toEqual(['keep']);
+
+    const inline = reconcile(legacy, ['2024', 'my tag', 'a,b'], 'remove', 'inline');
+    expect(inline.applied).toEqual([]);
+    expect(inline.skipped).toEqual(['2024', 'my tag', 'a,b']);
+    expect(inline.content).toBe(legacy);
+
+    const both = reconcile(legacy, ['2024', 'my tag', 'a,b'], 'remove', 'both');
+    expect(both.applied).toEqual(['2024', 'my tag', 'a,b']);
+    expect(readFrontmatter(both.content).tags).toEqual(['keep']);
+  });
+
+  /** Reproducing tests: add must refuse invalid tags in every location without mutating. */
+  const INVALID_CASES: Array<[string, string[], string[]]> = [
+    ['all-digit tag', ['2024'], ['2024']],
+    ['leading # with all-digit tag', ['#2024'], ['#2024']],
+    ['tag with space', ['my tag'], ['my tag']],
+    ['tag with comma', ['a,b'], ['a,b']],
+    ['tag with embedded #', ['a#b'], ['a#b']],
+    ['bare #', ['#'], ['#']],
+    ['whitespace only', ['   '], ['   ']],
+    ['hash followed by space', ['# foo'], ['# foo']],
+    ['mixed valid and invalid tags', ['valid', '2024', 'my tag', '#'], ['2024', 'my tag', '#']],
+  ];
+
+  it.each(
+    (['frontmatter', 'inline', 'both'] as const).flatMap((location) =>
+      INVALID_CASES.map(
+        ([label, tags, expectedInvalid]) => [location, label, tags, expectedInvalid] as const,
+      ),
+    ),
+  )('add in %s refuses %s with invalid_tag', (location, _label, tags, expectedInvalid) => {
+    const outcome = reconcileTags(BASE_NOTE, tags, 'add', location);
+    expect(outcome).toMatchObject({
+      ok: false,
+      reason: 'invalid_tag',
+      invalidTags: expectedInvalid,
+    });
+  });
+
+  it('deduplicates repeated invalid entries while preserving first-seen order', () => {
+    expect(findInvalidTags(['#hash', '2024', '2024', '#', '   ', '# foo', '#'])).toEqual([
+      '2024',
+      '#',
+      '   ',
+      '# foo',
+    ]);
+  });
+
+  it('still reports frontmatter_invalid when tags are valid on a broken frontmatter block', () => {
+    const broken = '---\nParagraph between rules\n---\nBody\n';
+    expect(reconcileTags(broken, ['valid'], 'add', 'both')).toMatchObject({
+      ok: false,
+      reason: 'frontmatter_invalid',
+    });
+  });
+});
+
+describe('isValidTag', () => {
+  it.each([
+    'a',
+    'hash',
+    'a/b',
+    'a/b/c',
+    '2024x',
+    'ok-tag/sub',
+    '123/456',
+    '123-456',
+    '12_34',
+    '_tag',
+    '-tag',
+    'café',
+    '日本語',
+    '✅done',
+    '١٢٣',
+    '１２３',
+    'wörk/日本語',
+  ])('accepts valid tag %j', (tag) => {
+    expect(isValidTag(tag)).toBe(true);
+  });
+
+  it.each([
+    '',
+    ' ',
+    '   ',
+    '0',
+    '2024',
+    'my tag',
+    'a\tb',
+    'a\nb',
+    'a,b',
+    'a#b',
+    '#',
+    '#hash',
+    '# foo',
+    'foo.bar',
+    'foo:bar',
+    'tag—dash',
+    'tag\u200bmore',
+    'tag⸮more',
+    'tag\u00a0more',
+    'a!b',
+    'a(b',
+    "a'b",
+    'a"b',
+    'a;b',
+    'a~b',
+  ])('rejects invalid tag %j', (tag) => {
+    expect(isValidTag(tag)).toBe(false);
+  });
+});
+
+describe('isValidTag / findInvalidTags stay linear in tag length', () => {
+  const fill = (unit: string, size: number) =>
+    unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+
+  it.each<[string, (size: number) => string, boolean]>([
+    ['a long valid tag', (n) => 'a'.repeat(n), true],
+    ['a long all-digit string', (n) => '1'.repeat(n), false],
+    ['one long line ending in a break', (n) => `${'a'.repeat(n)}\ny`, false],
+    ['line breaks throughout', (n) => fill('  \r\n', n), false],
+    ['repeated hashes', (n) => '#'.repeat(n), false],
+  ])(
+    'isValidTag checks %s in linear time',
+    async (_label, build, expected) => {
+      await expectLinearCost(build, (input) => {
+        expect(isValidTag(input)).toBe(expected);
+      });
+    },
+    0,
+  );
+
+  it.each<[string, (size: number) => string, boolean]>([
+    ['repeated leading hashes before a valid tag', (n) => `${'#'.repeat(n)}x`, true],
+    [
+      'leading whitespace and hashes ending in a break',
+      (n) => `${' '.repeat(n / 2)}${'#'.repeat(n / 2)}\ny`,
+      false,
+    ],
+    ['line breaks throughout', (n) => fill('  \r\n', n), false],
+  ])(
+    'findInvalidTags normalizes and checks %s in linear time',
+    async (_label, build, expectedValid) => {
+      await expectLinearCost(build, (input) => {
+        expect(findInvalidTags([input]).length === 0).toBe(expectedValid);
+      });
+    },
+    0,
+  );
+});
+
+describe('reconcileTags inline deduplication', () => {
+  it('writes each tag once inline when caller duplicates it or location is both with an existing inline tag', () => {
+    const dup = reconcileTags('Body\n', ['alpha', '#alpha'], 'add', 'inline');
+    expect(dup.ok).toBe(true);
+    if (!dup.ok) return;
+    expect(dup.content).toBe('Body\n#alpha\n');
+    expect(dup.applied).toEqual(['alpha']);
+
+    const both = reconcileTags('Body #alpha\n', ['alpha'], 'add', 'both');
+    expect(both.ok).toBe(true);
+    if (!both.ok) return;
+    expect(both.content).toBe('---\ntags:\n  - alpha\n---\nBody #alpha\n');
+    expect(both.applied).toEqual(['alpha']);
   });
 });

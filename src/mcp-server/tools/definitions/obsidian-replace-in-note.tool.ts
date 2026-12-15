@@ -197,9 +197,8 @@ export const obsidianReplaceInNote = tool('obsidian_replace_in_note', {
   async handler(input, ctx) {
     const svc = getObsidianService();
     const { target } = input;
-    const note = await svc.getNoteJson(ctx, target);
-    // The write goes to the note this read returned, never to a second resolution of `target`.
-    const pathTarget = svc.pinTarget(target, note.path);
+    // Gate write scope before reading (or in one read for active/periodic) and pin the write target.
+    const { note, pinned: pathTarget } = await svc.getWritableNoteJson(ctx, target);
     // Delivered bytes — not note.stat.size (see ObsidianService.tryGetSize).
     const previousSizeInBytes = Buffer.byteLength(note.content, 'utf8');
 

@@ -105,6 +105,9 @@ describe('obsidian://vault/{+path}', () => {
   });
 
   it('rejects a traversal segment that only appears once decoded', async () => {
+    const declared = obsidianVaultNote.errors?.find((e) => e.reason === 'path_traversal');
+    expect(declared?.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(declared?.recovery).toBeTypeOf('string');
     await expect(
       obsidianVaultNote.handler(
         obsidianVaultNote.params!.parse({ path: 'Notes/%2E%2E/Secret.md' }),
@@ -115,7 +118,7 @@ describe('obsidian://vault/{+path}', () => {
       ),
     ).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
-      data: { reason: 'path_traversal' },
+      data: { reason: 'path_traversal', recovery: { hint: declared?.recovery } },
     });
   });
 
