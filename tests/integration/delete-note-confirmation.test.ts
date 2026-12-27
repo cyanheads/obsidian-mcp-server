@@ -62,9 +62,9 @@ interface VaultStub {
 }
 
 /**
- * The slice of the Local REST API `obsidian_delete_note` touches: a GET for the
- * content the confirmation quotes and its consent record hashes (as `note+json`
- * when asked for it, the way the plugin serves it), and the DELETE itself.
+ * The slice of the Local REST API `obsidian_delete_note` touches: a HEAD that
+ * checks the path (as `note+json`), one for the size the confirmation quotes, a
+ * GET for the content its consent record hashes, and the DELETE.
  * `GET /` answers the capability probe so an unexpected 404 there cannot
  * colour a failure.
  */
@@ -74,23 +74,14 @@ async function startVaultStub(): Promise<VaultStub> {
     const path = (req.url ?? '').split('?')[0] ?? '';
     calls.push(`${req.method} ${path}`);
 
-    if (req.method === 'GET' && path === NOTE_PATH) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && path === NOTE_PATH) {
       const json = (req.headers.accept ?? '').includes('json');
       res.writeHead(200, {
         'content-type': json ? 'application/vnd.olrapi.note+json' : 'text/markdown; charset=utf-8',
         'content-disposition': 'attachment; filename="Note.md"',
+        ...(json ? {} : { 'content-length': Buffer.byteLength(NOTE_BODY) }),
       });
-      res.end(
-        json
-          ? JSON.stringify({
-              path: 'Note.md',
-              content: NOTE_BODY,
-              frontmatter: {},
-              tags: [],
-              stat: { ctime: 0, mtime: 0, size: 0 },
-            })
-          : NOTE_BODY,
-      );
+      res.end(req.method === 'GET' ? NOTE_BODY : undefined);
       return;
     }
     if (req.method === 'DELETE' && path === NOTE_PATH) {
@@ -579,10 +570,12 @@ describe('obsidian_delete_note with the confirmation off, stateless HTTP', () =>
       previousSizeInBytes: 13,
       currentSizeInBytes: 0,
     });
-    /** `note+json` for the exact-path check, raw markdown for the bytes, then the DELETE. */
-    expect(
-      vault.calls.filter((c) => c.startsWith('GET /vault/') || c.startsWith('DELETE')),
-    ).toEqual([`GET ${NOTE_PATH}`, `GET ${NOTE_PATH}`, `DELETE ${NOTE_PATH}`]);
+    /** The exact-path check, the size, then the DELETE: nothing is downloaded. */
+    expect(vault.calls.filter((c) => c.includes(' /vault/'))).toEqual([
+      `HEAD ${NOTE_PATH}`,
+      `HEAD ${NOTE_PATH}`,
+      `DELETE ${NOTE_PATH}`,
+    ]);
   });
 
   it('advertises that it deletes without asking', async () => {

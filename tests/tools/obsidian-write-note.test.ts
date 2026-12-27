@@ -9,19 +9,20 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
+import { obsidianAppendToNote } from '@/mcp-server/tools/definitions/obsidian-append-to-note.tool.js';
 import { obsidianWriteNote } from '@/mcp-server/tools/definitions/obsidian-write-note.tool.js';
 import {
-  type DispatchOpts,
-  type DynamicReply,
   documentMapV2,
   type HeadingTree,
   instructionOf,
   markdownText,
+  mockResponse,
   noteJson,
   repeatKey,
   servePluginVersion,
   setupHarness,
 } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 
@@ -109,7 +110,7 @@ describe('obsidian_write_note (whole file)', () => {
   it('refuses to clobber an existing note when overwrite is false', async () => {
     const pool = harness.current().pool;
     pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(500));
-    pool.intercept({ path: '/vault/', method: 'GET' }).reply(200, { files: ['Note.md'] });
+    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '');
 
     let putCalled = false;
     pool.intercept({ path: '/vault/Note.md', method: 'PUT' }).reply(() => {
@@ -135,6 +136,7 @@ describe('obsidian_write_note (whole file)', () => {
   it('overwrites an existing note when overwrite is true and reports both sizes', async () => {
     const pool = harness.current().pool;
     pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(5000));
+    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '');
 
     let seenBody = '';
     pool.intercept({ path: '/vault/Note.md', method: 'PUT' }).reply((opts) => {
@@ -162,40 +164,39 @@ describe('obsidian_write_note (whole file)', () => {
     });
   });
 
-  /** The case-variant listing runs only on a refused write; a catch-all records anything else. */
   it.each([
-    ['a write to a new path', 404, false],
-    ['an exact-case overwrite', 200, true],
-  ])('sends HEAD, PUT, HEAD and nothing else for %s', async (_label, headStatus, overwrite) => {
-    const pool = harness.current().pool;
-    const seen: string[] = [];
-    const record = (opts: DispatchOpts, statusCode: number): DynamicReply => {
-      seen.push(`${opts.method} ${opts.path}`);
-      return { statusCode, data: '', responseOptions: { headers: { 'content-length': '4' } } };
-    };
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply((o) => record(o, headStatus));
-    pool.intercept({ path: '/vault/Note.md', method: 'PUT' }).reply((o) => record(o, 200));
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply((o) => record(o, 200));
-    pool.intercept({ path: () => true }).reply((o) => record(o, 500));
-
-    await obsidianWriteNote.handler(
-      obsidianWriteNote.input.parse({
-        target: { type: 'path', path: 'Note.md' },
-        content: 'body',
-        overwrite,
-      }),
-      createMockContext({ errors: obsidianWriteNote.errors }),
-    );
-
-    expect(seen).toEqual(['HEAD /vault/Note.md', 'PUT /vault/Note.md', 'HEAD /vault/Note.md']);
+    [
+      'an exact-case overwrite',
+      { 'Notes/a.md': 'old' },
+      true,
+      ['HEAD', 'HEAD note+json', 'PUT', 'HEAD'],
+    ],
+    [
+      'an exact-case file it may not overwrite',
+      { 'Notes/a.md': 'old' },
+      false,
+      ['HEAD', 'HEAD note+json'],
+    ],
+  ])('lists no folder for %s', async (_label, files, overwrite, sent) => {
+    const vault = installNoteVault(files);
+    await runToolContract(obsidianWriteNote, {
+      target: { type: 'path', path: 'Notes/a.md' },
+      content: 'body',
+      overwrite,
+    });
+    expect(
+      vault.requests.map(({ method, headers }) =>
+        headers.get('accept')?.includes('note+json') ? `${method} note+json` : method,
+      ),
+    ).toEqual(sent);
   });
 });
 
 /**
  * `Notes/case.md` exists; the caller writes `Notes/Case.md`. On a
- * case-insensitive filesystem the HEAD answers 200 for the folded spelling and
- * Obsidian's `Vault.create` refuses the PUT with HTTP 500 "File already
- * exists." (Local REST API 5.2.0). The real name comes from the parent listing.
+ * case-insensitive filesystem the size HEAD answers 200 for the folded
+ * spelling, and the note-JSON HEAD, which asks the index, 404. The real name
+ * comes from the parent listing.
  */
 describe('obsidian_write_note (case variant on a case-insensitive filesystem)', () => {
   const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
@@ -211,20 +212,16 @@ describe('obsidian_write_note (case variant on a case-insensitive filesystem)', 
     overwrite,
   });
 
-  /** HEAD 200, then the refused PUT queued four deep; returns the PUT count. */
-  function serveRefusedPut(): () => number {
+  /** The size HEAD, the index's 404, and a PUT that would write; returns the PUT count. */
+  function servePut(): () => number {
     const pool = harness.current().pool;
     pool.intercept({ path: '/vault/Notes/Case.md', method: 'HEAD' }).reply(200, '', cl(7));
+    pool.intercept({ path: '/vault/Notes/Case.md', method: 'HEAD' }).reply(404, '');
     let puts = 0;
-    for (let i = 0; i < 4; i++) {
-      pool.intercept({ path: '/vault/Notes/Case.md', method: 'PUT' }).reply(() => {
-        puts++;
-        return {
-          statusCode: 500,
-          data: { message: 'Internal Server Error\nFile already exists.', errorCode: 50000 },
-        };
-      });
-    }
+    pool.intercept({ path: '/vault/Notes/Case.md', method: 'PUT' }).reply(() => {
+      puts++;
+      return { statusCode: 204, data: '' };
+    });
     return () => puts;
   }
 
@@ -235,36 +232,36 @@ describe('obsidian_write_note (case variant on a case-insensitive filesystem)', 
     else listing.reply(200, { files });
   }
 
-  it.each([
-    ['overwrite: true, after one refused PUT', true, 1],
-    ['overwrite: false, before any PUT', false, 0],
-  ])('names the existing note on both surfaces (%s)', async (_label, overwrite, putCount) => {
-    const puts = serveRefusedPut();
-    serveListing(['Other.md', 'case.md']);
+  it.each([true, false])(
+    'names the existing note on both surfaces, overwrite: %s',
+    async (overwrite) => {
+      const puts = servePut();
+      serveListing(['Other.md', 'case.md']);
 
-    const res = await runToolContract(obsidianWriteNote, input(overwrite));
+      const res = await runToolContract(obsidianWriteNote, input(overwrite));
 
-    expect(res.isError).toBe(true);
-    expect(puts()).toBe(putCount);
-    const error = errorOf(res);
-    expect(error.code).toBe(JsonRpcErrorCode.Conflict);
-    expect(error.data).toMatchObject({
-      reason: 'case_variant_exists',
-      path: 'Notes/Case.md',
-      existingPath: 'Notes/case.md',
-      recovery: { hint: contractRecovery },
-    });
-    const text = markdownText(textOf(res));
-    expect(text).toContain("Note 'Notes/case.md' already exists");
-    expect(text).toContain(contractRecovery);
-    expect(text).not.toContain('Internal Server Error');
-  });
+      expect(res.isError).toBe(true);
+      expect(puts()).toBe(0);
+      const error = errorOf(res);
+      expect(error.code).toBe(JsonRpcErrorCode.Conflict);
+      expect(error.data).toMatchObject({
+        reason: 'case_variant_exists',
+        path: 'Notes/Case.md',
+        existingPath: 'Notes/case.md',
+        recovery: { hint: contractRecovery },
+      });
+      const text = markdownText(textOf(res));
+      expect(text).toContain("Note 'Notes/case.md' already exists");
+      expect(text).toContain(contractRecovery);
+      expect(text).not.toContain('Internal Server Error');
+    },
+  );
 
   it.each([
     ['the exact name is listed', ['Case.md', 'case-notes.md']],
     ['nothing in the folder matches', ['Other.md']],
   ])('keeps file_exists when overwrite is false and %s', async (_label, files) => {
-    const puts = serveRefusedPut();
+    const puts = servePut();
     serveListing(files);
 
     const res = await runToolContract(obsidianWriteNote, input(false));
@@ -281,46 +278,46 @@ describe('obsidian_write_note (case variant on a case-insensitive filesystem)', 
     ['more than one listed file matches ignoring case', ['case.md', 'CASE.md']],
     ['the folder listing itself fails', 'fails'],
   ] as Array<[string, string[] | 'fails']>)('omits existingPath when %s', async (_label, files) => {
-    const puts = serveRefusedPut();
+    const puts = servePut();
     serveListing(files);
 
     const res = await runToolContract(obsidianWriteNote, input(true));
 
-    expect(puts()).toBe(1);
+    expect(puts()).toBe(0);
     const { data } = errorOf(res);
     expect(data).toMatchObject({ reason: 'case_variant_exists', path: 'Notes/Case.md' });
     expect(Object.hasOwn(data, 'existingPath')).toBe(false);
     expect(textOf(res)).toContain('Notes/Case.md');
   });
 
-  it.each([
-    ['overwrite: true, after the refused PUT', true],
-    ['overwrite: false, after the HEAD', false],
-  ])('propagates a cancellation during the folder listing (%s)', async (_label, overwrite) => {
-    serveRefusedPut();
-    const controller = new AbortController();
-    const cancelled = Object.assign(new Error('aborted'), { name: 'AbortError' });
-    harness
-      .current()
-      .pool.intercept({ path: '/vault/Notes/', method: 'GET' })
-      .reply(() => {
-        controller.abort();
-        throw cancelled;
-      });
+  it.each([true, false])(
+    'propagates a cancellation during the folder listing, overwrite: %s',
+    async (overwrite) => {
+      servePut();
+      const controller = new AbortController();
+      const cancelled = Object.assign(new Error('aborted'), { name: 'AbortError' });
+      harness
+        .current()
+        .pool.intercept({ path: '/vault/Notes/', method: 'GET' })
+        .reply(() => {
+          controller.abort();
+          throw cancelled;
+        });
 
-    const call = obsidianWriteNote.handler(
-      obsidianWriteNote.input.parse(input(overwrite)),
-      createMockContext({ signal: controller.signal, errors: obsidianWriteNote.errors }),
-    );
+      const call = obsidianWriteNote.handler(
+        obsidianWriteNote.input.parse(input(overwrite)),
+        createMockContext({ signal: controller.signal, errors: obsidianWriteNote.errors }),
+      );
 
-    await expect(call).rejects.toBe(cancelled);
-  });
+      await expect(call).rejects.toBe(cancelled);
+    },
+  );
 });
 
 describe('obsidian_write_note (section)', () => {
   it('PATCHes with replace + heading delimiter (force-apply: no Reject header)', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     serveMap({ Top: { Sub: {} } });
 
     let seenHeaders: Record<string, string> = {};
@@ -357,7 +354,7 @@ describe('obsidian_write_note (section)', () => {
 
   it('strips a leading duplicate heading line from content when targeting a heading', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     serveMap({ Top: { 'Section A': {} } });
 
     let seenBody = '';
@@ -381,7 +378,7 @@ describe('obsidian_write_note (section)', () => {
 
   it('preserves content unchanged when the leading heading does not match the target', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     serveMap({ Top: { 'Section A': {} } });
 
     let seenBody = '';
@@ -415,7 +412,7 @@ describe('obsidian_write_note (section)', () => {
     content: string,
   ): Promise<string> {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     serveMap(headings);
     let seenBody = '';
     pool.intercept({ path: '/vault/Note.md', method: 'PATCH' }).reply((opts) => {
@@ -485,7 +482,7 @@ describe('obsidian_write_note (section)', () => {
 
   it('rejects a heading path that repeats in the note without writing', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     // # Root / ## Dup / ## Dup
     serveMap({ Root: { Dup: {}, [repeatKey('Dup', 1)]: {} } });
     // No PATCH intercept — a write here would surface "No mock intercept".
@@ -504,26 +501,16 @@ describe('obsidian_write_note (section)', () => {
     });
   });
 
-  it('uses application/json when contentType is "json"', async () => {
-    const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(404, '');
-
-    let seenContentType = '';
-    pool.intercept({ path: '/vault/Note.md', method: 'PUT' }).reply((opts) => {
-      seenContentType = lowerKeys(opts.headers)['content-type'] ?? '';
-      return { statusCode: 200, data: '' };
+  it('writes a JSON value as its text, whole file', async () => {
+    const vault = installNoteVault({ 'data.json': '{"old":true}' });
+    const res = await runToolContract(obsidianWriteNote, {
+      target: { type: 'path', path: 'data.json' },
+      content: '{ "a": 1 }',
+      contentType: 'json',
+      overwrite: true,
     });
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(7));
-
-    await obsidianWriteNote.handler(
-      obsidianWriteNote.input.parse({
-        target: { type: 'path', path: 'Note.md' },
-        content: '{"a":1}',
-        contentType: 'json',
-      }),
-      createMockContext({ errors: obsidianWriteNote.errors }),
-    );
-    expect(seenContentType).toBe('application/json');
+    expect(res.structuredContent).toMatchObject({ created: false, currentSizeInBytes: 7 });
+    expect(vault.text('data.json')).toBe('{"a":1}');
   });
 });
 
@@ -539,7 +526,7 @@ describe('obsidian_write_note (section, plugin v5.x)', () => {
    */
   function serveReads(note = '# Top\n## Section A\nold\n') {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     servePluginVersion(pool, '5.2.0');
     pool
       .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -691,8 +678,11 @@ describe('obsidian_write_note / format()', () => {
 describe('obsidian_write_note / frontmatter_invalid on upstream HTTP 400 errorCode 40005 (#195)', () => {
   it('surfaces frontmatter_invalid with declared recovery on section replace', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'HEAD' }).reply(200, '', cl(40));
+    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'GET' }).reply(200, 'x'.repeat(40));
     servePluginVersion(pool, '5.6.0');
+    pool
+      .intercept({ path: '/vault/BrokenYaml.md', method: 'GET' })
+      .reply(200, noteJson('BrokenYaml.md', '---\na: [\n---\na block ^b\n'));
     pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
       errorCode: 40005,
       message: 'Document frontmatter could not be parsed.',
@@ -700,9 +690,8 @@ describe('obsidian_write_note / frontmatter_invalid on upstream HTTP 400 errorCo
 
     const res = await runToolContract(obsidianWriteNote, {
       target: { type: 'path', path: 'BrokenYaml.md' },
-      section: { type: 'frontmatter', target: 'status' },
-      content: '"at-risk"',
-      contentType: 'json',
+      section: { type: 'block', target: 'b' },
+      content: 'at risk',
     });
 
     expect(res.isError).toBe(true);
@@ -722,5 +711,384 @@ describe('obsidian_write_note / frontmatter_invalid on upstream HTTP 400 errorCo
     );
     expect(text).toContain(declared!.recovery);
     expect(text).not.toContain('Document frontmatter could not be parsed.');
+  });
+});
+
+describe('obsidian_write_note / a frontmatter section', () => {
+  const NOTE = '---\n# by hand\nzip: 02134\nstatus: draft # now\n---\nbody\n';
+  const replace = (target: string) =>
+    runToolContract(obsidianWriteNote, {
+      target: { type: 'path', path: 'N.md' },
+      section: { type: 'frontmatter', target },
+      content: '"at-risk"',
+      contentType: 'json',
+    });
+
+  it('changes the value alone, comment kept, with no PATCH', async () => {
+    const vault = installNoteVault({ 'N.md': NOTE });
+    const res = await replace('status');
+    expect(vault.text('N.md')).toBe(NOTE.replace('draft', 'at-risk'));
+    expect(res.structuredContent).toEqual({
+      path: 'N.md',
+      sectionTargeted: true,
+      sectionTarget: 'status',
+      created: false,
+      previousSizeInBytes: 54,
+      currentSizeInBytes: 56,
+    });
+    expect(vault.log).toEqual(['GET /vault/N.md', 'PUT /vault/N.md', 'HEAD /vault/N.md']);
+  });
+
+  it('fails section_target_missing, naming another spelling, and writes nothing', async () => {
+    const vault = installNoteVault({ 'N.md': NOTE });
+    const res = await replace('Status');
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        message:
+          "N.md has no property named 'Status', but it has 'status', which differs only in letter case.",
+        data: { reason: 'section_target_missing' },
+      },
+    });
+    expect(vault.text('N.md')).toBe(NOTE);
+  });
+});
+
+describe('obsidian_write_note / a block whose ID the note has in another letter case', () => {
+  it('says that a link to the ID opens the other block', async () => {
+    const vault = installNoteVault({ 'N.md': '- a\n  - b ^x\n\nc ^X\n' });
+    const res = await runToolContract(obsidianWriteNote, {
+      target: { type: 'path', path: 'N.md' },
+      section: { type: 'block', target: 'x' },
+      content: '- d ^x',
+    });
+    expect(vault.text('N.md')).toBe('- a\n  - d ^x\n\nc ^X\n');
+    const notice = expect.stringContaining('while a link to the ID opens the last one');
+    expect(res.structuredContent).toEqual({
+      path: 'N.md',
+      sectionTargeted: true,
+      sectionTarget: 'x',
+      created: false,
+      previousSizeInBytes: 19,
+      currentSizeInBytes: 19,
+      notice,
+    });
+    expect(res.content.map((b) => (b as { text?: string }).text ?? '').join('\n')).toEqual(notice);
+  });
+});
+
+describe.each(['5.6.0', '5.4.0', '5.0.0'] as const)(
+  'obsidian_write_note / a file already at the path — plugin %s',
+  (plugin) => {
+    const write = (path: string, overwrite = true) =>
+      runToolContract(obsidianWriteNote, {
+        target: { type: 'path', path },
+        content: 'new',
+        overwrite,
+      });
+    const writes = (vault: ReturnType<typeof installNoteVault>) =>
+      vault.requests.filter(({ method }) => method !== 'GET' && method !== 'HEAD');
+
+    it.each([
+      ['the file name', 'Notes/Plan.md', 'Notes/plan.md', true],
+      ['a folder name', 'Notes/Plan.md', 'notes/Plan.md', true],
+      ['a folder name', 'Notes/Plan.md', 'notes/Plan.md', false],
+      ['a no-break space', 'Notes/To do.md', 'Notes/To\u202fdo.md', false],
+    ])(
+      'refuses another spelling of the file, by %s, before sending anything: %j, %j, overwrite %s',
+      async (_by, held, asked, overwrite) => {
+        const vault = installNoteVault({ [held]: 'first' }, { plugin });
+        const res = await write(asked, overwrite);
+        expect(res.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.Conflict,
+            data: { reason: 'case_variant_exists', path: asked, existingPath: held },
+          },
+        });
+        expect(JSON.stringify(res.content)).toContain(held);
+        expect(writes(vault)).toEqual([]);
+      },
+    );
+
+    it('refuses to overwrite a file no listing shows under a matching name', async () => {
+      const vault = installNoteVault({ 'Stra\u00dfe.md': 'first' }, { plugin });
+      const res = await write('STRASSE.md');
+      const { data } = (res.structuredContent as { error: { data: Record<string, unknown> } })
+        .error;
+      expect(data).toMatchObject({ reason: 'case_variant_exists', path: 'STRASSE.md' });
+      expect(Object.hasOwn(data, 'existingPath')).toBe(false);
+      expect(writes(vault)).toEqual([]);
+    });
+
+    it('overwrites a file Obsidian does not index, only when asked to', async () => {
+      const vault = installNoteVault({ '.claude/CLAUDE.md': 'first' }, { plugin });
+      expect((await write('.claude/CLAUDE.md', false)).structuredContent).toMatchObject({
+        error: { data: { reason: 'file_exists' } },
+      });
+      expect(vault.text('.claude/CLAUDE.md')).toBe('first');
+      expect((await write('.claude/CLAUDE.md')).structuredContent).toMatchObject({
+        path: '.claude/CLAUDE.md',
+        created: false,
+        previousSizeInBytes: 5,
+        currentSizeInBytes: 3,
+      });
+      expect(vault.text('.claude/CLAUDE.md')).toBe('new');
+    });
+
+    it('creates a file under the name Obsidian gives it, and reports that name', async () => {
+      const vault = installNoteVault({}, { plugin });
+      const res = await write('Notes/9.41\u202fAM Zoe\u0308.md', false);
+      expect(res.structuredContent).toMatchObject({
+        path: 'Notes/9.41 AM Zo\u00eb.md',
+        created: true,
+        currentSizeInBytes: 3,
+      });
+      expect(vault.text('Notes/9.41 AM Zo\u00eb.md')).toBe('new');
+    });
+  },
+);
+
+describe('obsidian_write_note / the folder of a new file', () => {
+  const write = (path: string) =>
+    runToolContract(obsidianWriteNote, { target: { type: 'path', path }, content: 'x' });
+
+  it('goes in under the vault’s own spelling, and says so with any other notice', async () => {
+    const vault = installNoteVault({ 'Archive/a.md': 'x' });
+    const res = await write('archive/Plan');
+    const { notice, path } = res.structuredContent as { notice: string; path: string };
+    expect(path).toBe('Archive/Plan');
+    expect(vault.log).toContain('PUT /vault/Archive/Plan');
+    expect(notice).toContain('The path `archive/Plan` became `Archive/Plan`');
+    expect(notice).toContain('write it to `Archive/Plan.md`');
+    expect(markdownText((res.content[1] as { text: string }).text)).toContain(
+      'became Archive/Plan',
+    );
+  });
+
+  it('is reported as the vault spells it when it had no file to be listed by', async () => {
+    const vault = installNoteVault({}, { folders: ['Archive'] });
+    const res = await write('archive/Plan.md');
+    expect(res.structuredContent).toEqual({
+      path: 'Archive/Plan.md',
+      sectionTargeted: false,
+      created: true,
+      previousSizeInBytes: 0,
+      currentSizeInBytes: 1,
+      notice: expect.stringMatching(
+        /^The path `archive\/Plan\.md` became `Archive\/Plan\.md`.+it also keeps the file as `archive\/Plan\.md`/,
+      ),
+    });
+    expect(vault.files()).toEqual(['Archive/Plan.md']);
+  });
+
+  it.each([
+    ['obsidian_write_note', obsidianWriteNote],
+    ['obsidian_append_to_note', obsidianAppendToNote],
+  ])('under a path list, %s names no tool for a reserved name', async (_name, tool) => {
+    installNoteVault({}, { config: { denyPaths: ['hidden'] } });
+    const res = await runToolContract(tool, {
+      target: { type: 'path', path: 'Docs/block/a.md' },
+      content: 'x',
+    });
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'reserved_name',
+          recovery: {
+            hint: 'Choose a path without that name, or ask the user to create the file in Obsidian: once it is there, it can be read, written, and opened.',
+          },
+        },
+      },
+    });
+  });
+
+  it('is refused when the vault’s spelling of it lies outside the write scope', async () => {
+    const vault = installNoteVault(
+      { 'Straße/a.md': 'x' },
+      { config: { readPaths: ['strasse', 'straße'], writePaths: ['strasse'] } },
+    );
+    const res = await write('STRASSE/b.md');
+    expect(res.structuredContent).toMatchObject({
+      error: { data: { reason: 'path_forbidden', path: 'Straße/b.md' } },
+    });
+    expect(vault.log.filter((line) => line.startsWith('PUT'))).toEqual([]);
+  });
+});
+
+describe('obsidian_write_note / a new file under a name the plugin reads as a section', () => {
+  const write = (path: string, more: { overwrite?: boolean } = {}) =>
+    runToolContract(obsidianWriteNote, { target: { type: 'path', path }, content: 'x', ...more });
+  const recovery = obsidianWriteNote.errors?.find((e) => e.reason === 'reserved_name')?.recovery;
+
+  it.each([
+    ['block/a.md', 'block'],
+    ['Docs/heading/deep/a.md', 'heading'],
+    ['Docs/frontmatter', 'frontmatter'],
+  ])('refuses %s, naming the folder or file at fault', async (path, name) => {
+    installNoteVault();
+    const res = await write(path);
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining(`'${name}'`),
+        data: { path, reason: 'reserved_name', recovery: { hint: recovery } },
+      },
+    });
+    expect(recovery).toContain('obsidian_open_in_ui');
+    expect(markdownText((res.content[0] as { text: string }).text)).toContain(recovery);
+  });
+
+  it('overwrites a file already there, as the recovery says', async () => {
+    const vault = installNoteVault({ 'Docs/block/a.md': '' });
+    const res = await write('Docs/block/a.md', { overwrite: true });
+    expect(res.structuredContent).toMatchObject({ created: false, currentSizeInBytes: 1 });
+    expect(vault.text('Docs/block/a.md')).toBe('x');
+  });
+
+  it('leaves a 404 on any other path as it is', async () => {
+    const vault = installNoteVault();
+    vault.before = ({ method }) =>
+      method === 'PUT' ? mockResponse('{"message":"Not Found"}', { status: 404 }) : undefined;
+    const res = await write('Docs/Block/block.md');
+    expect(res.structuredContent).toMatchObject({ error: { data: { reason: 'note_missing' } } });
+  });
+});
+
+describe('obsidian_write_note / a new file without an extension', () => {
+  const write = (path: string, more: { overwrite?: boolean } = {}) =>
+    runToolContract(obsidianWriteNote, { target: { type: 'path', path }, content: 'x', ...more });
+  const noticeOf = (res: Awaited<ReturnType<typeof write>>) =>
+    (res.structuredContent as { notice?: string }).notice;
+
+  it('gives the notice on both surfaces, naming the note already there', async () => {
+    const vault = installNoteVault({ 'Ideas/Roadmap.md': 'theirs' });
+    const res = await write('Ideas/roadmap');
+    expect(res.structuredContent).toMatchObject({ path: 'Ideas/roadmap', created: true });
+    expect(noticeOf(res)).toContain('The note `Ideas/Roadmap.md` already exists');
+    expect(JSON.stringify(res.content)).toContain('The note `Ideas/Roadmap.md` already exists');
+    expect(vault.text('Ideas/Roadmap.md')).toBe('theirs');
+  });
+
+  it('gives none for a name with an extension, and looks for no note', async () => {
+    const vault = installNoteVault();
+    expect(noticeOf(await write('Node.js'))).toBeUndefined();
+    expect(vault.log.map((line) => line.split(' ')[0])).toEqual(['HEAD', 'PUT', 'HEAD']);
+  });
+
+  it('gives none for a file that was already there', async () => {
+    installNoteVault({ LICENSE: 'MIT' });
+    const res = await write('LICENSE', { overwrite: true });
+    expect(res.structuredContent).toMatchObject({ created: false });
+    expect(noticeOf(res)).toBeUndefined();
+  });
+
+  it('looks for the note after its turn, so the listing holds up no other write', async () => {
+    const vault = installNoteVault();
+    let release = () => {};
+    const listed = new Promise<void>((resolve) => {
+      vault.before = ({ route }) => {
+        if (route !== '/vault/Ideas/' || vault.text('Ideas/Roadmap') === undefined) return;
+        resolve();
+        return new Promise<void>((done) => {
+          release = done;
+        });
+      };
+    });
+    const first = write('Ideas/Roadmap');
+    await listed;
+    const second = await write('Ideas/Roadmap', { overwrite: true });
+    expect(second.structuredContent).toMatchObject({ created: false });
+    release();
+    expect(noticeOf(await first)).toContain('`Ideas/Roadmap.md`');
+  });
+});
+
+describe('obsidian_write_note / a create that meets another writer', () => {
+  const create = (content: string, more: { overwrite?: boolean } = {}) =>
+    runToolContract(obsidianWriteNote, {
+      target: { type: 'path', path: 'Notes/a.md' },
+      content,
+      ...more,
+    });
+  const dataOf = (res: Awaited<ReturnType<typeof create>>) =>
+    (res.structuredContent as { error?: { data: Record<string, unknown> } }).error?.data;
+
+  it.each(['5.6.0', '5.4.0'] as const)(
+    'two creates of one path: the first creates, the second fails file_exists — plugin %s',
+    async (plugin) => {
+      const vault = installNoteVault({}, { plugin });
+      const [first, second] = await Promise.all([create('one'), create('two')]);
+      expect(first?.structuredContent).toMatchObject({ created: true, currentSizeInBytes: 3 });
+      expect(second && dataOf(second)).toMatchObject({ reason: 'file_exists', path: 'Notes/a.md' });
+      expect(vault.text('Notes/a.md')).toBe('one');
+    },
+  );
+
+  it.each([
+    ['Notes/a.md', { reason: 'file_exists', path: 'Notes/a.md' }],
+    [
+      'Notes/A.md',
+      { reason: 'case_variant_exists', path: 'Notes/a.md', existingPath: 'Notes/A.md' },
+    ],
+  ])('a file that appears as %s after the check is classified and kept', async (name, data) => {
+    const vault = installNoteVault();
+    vault.before = ({ method }) => {
+      if (method === 'PUT') vault.outside(name, 'theirs');
+    };
+    const res = await create('mine');
+    expect(res.isError).toBe(true);
+    expect(dataOf(res)).toMatchObject(data);
+    expect(vault.text(name)).toBe('theirs');
+  });
+
+  it('fails conflict, never file_exists, when a lost attempt may have created the file', async () => {
+    const vault = installNoteVault();
+    vault.after = ({ method }) => {
+      if (method !== 'PUT') return;
+      vault.after = () => {};
+      vault.outside('Notes/a.md', 'theirs');
+      throw Object.assign(new TypeError('closed'), { code: 'ECONNRESET' });
+    };
+    const res = await create('mine');
+    const declared = obsidianWriteNote.errors?.find((e) => e.reason === 'conflict');
+    expect(declared).toBeDefined();
+    expect(dataOf(res)).toMatchObject({
+      reason: 'conflict',
+      recovery: { hint: declared?.recovery },
+    });
+    expect(JSON.stringify(res.content)).toContain('may already have been applied');
+  });
+
+  it('asks the plugin to refuse an existing file only on a create without overwrite', async () => {
+    const vault = installNoteVault();
+    await create('one', { overwrite: true });
+    await create('two', { overwrite: true });
+    vault.remove('Notes/a.md');
+    await create('three');
+    expect(
+      vault.requests.filter((r) => r.method === 'PUT').map((r) => r.headers.get('if-none-match')),
+    ).toEqual([null, null, '*']);
+  });
+});
+
+describe('obsidian_write_note / `contentType: "json"` with content that is not JSON', () => {
+  it('fails `json_invalid`, saying how to write the value', async () => {
+    const vault = installNoteVault({ 'N.md': '---\nstatus: a\n---\n' });
+    const res = await runToolContract(obsidianWriteNote, {
+      target: { type: 'path', path: 'N.md' },
+      content: 'draft',
+      contentType: 'json',
+      overwrite: true,
+    });
+    const hint = obsidianWriteNote.errors?.find((e) => e.reason === 'json_invalid')?.recovery;
+    expect(hint).toContain('`"\\"draft\\""`');
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: '`content` is not valid JSON, so nothing was written.',
+        data: { path: 'N.md', reason: 'json_invalid', recovery: { hint } },
+      },
+    });
+    expect(vault.text('N.md')).toBe('---\nstatus: a\n---\n');
   });
 });

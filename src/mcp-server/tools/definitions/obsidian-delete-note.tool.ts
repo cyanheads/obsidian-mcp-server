@@ -2,7 +2,7 @@
  * @fileoverview obsidian_delete_note — permanently delete a note. Built by a
  * factory because the confirmation is an operator choice
  * (`OBSIDIAN_DELETE_ELICITATION`, read in the entry point): off, the handler
- * checks write scope, reads the note, and deletes. On, it suspends via
+ * checks write scope, checks the exact path, and deletes. On, it suspends via
  * `ctx.requestInput` to confirm with the user before the DELETE, and is
  * re-entered with the answer on `ctx.inputs`; the answer counts only on a
  * round that redeems the consent record this handler stored when it asked.
@@ -15,6 +15,9 @@ import { type Context, inputRequired, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getObsidianService, type ObsidianService } from '@/services/obsidian/obsidian-service.js';
+import type { PathTarget } from '@/services/obsidian/types.js';
+import { isUnindexedPath } from './_shared/note-path.js';
+import { requireNote } from './_shared/require-note.js';
 import { TargetSchema } from './_shared/schemas.js';
 import { didYouMean, findSimilarPaths } from './_shared/suggest-paths.js';
 
@@ -40,29 +43,33 @@ const ConsentRecord = z.object({
 });
 
 /**
- * Read the note at exactly `path`, letter case included, before anything can
- * be deleted. The plugin's raw-markdown read and its v4.x DELETE
+ * Resolve when a note is at exactly `target`, letter case included, before
+ * anything can be deleted. The plugin's raw reads and its v4.x DELETE
  * (`adapter.exists` + `adapter.remove`) case-fold on a case-insensitive
- * filesystem (macOS, Windows), so a wrong-case path would read — and then
- * permanently remove — the differently-cased note. The `note+json` read
- * resolves through Obsidian's case-sensitive vault index on v4.x and v5.x, so
- * a wrong-case path 404s here. A miss names the case-insensitive and
- * extension-stripped near matches in its folder; a delete never substitutes
- * one. A folder path still fails `path_is_directory`: the folder listing has
- * no `Content-Disposition` on this route either.
+ * filesystem (macOS, Windows), so a wrong-case path would find — and then
+ * permanently remove — the differently-cased note. `requireNote` asks
+ * Obsidian's case-sensitive vault index on v4.x and v5.x, so a wrong-case path
+ * fails here. A miss names the files it may have meant (`findSimilarPaths`); a
+ * delete never substitutes one. A folder path fails `path_is_directory`.
  *
- * The bytes come from a second, raw-markdown read of the path that read
- * confirmed. `note+json` serves `cachedRead`, which lags a change made outside
- * Obsidian (sync, git, another editor) until its file watcher fires, so a
- * hash of it could match a consent record for text the file no longer holds.
+ * A name that starts with a dot is not in the index, so its exact spelling
+ * can't be checked and it is refused, whether or not the file is there.
  */
-async function readExactNote(ctx: Context, svc: ObsidianService, path: string): Promise<string> {
-  const target = { type: 'path' as const, path };
+async function requireExactNote(
+  ctx: Context,
+  svc: ObsidianService,
+  target: PathTarget,
+): Promise<void> {
   try {
-    await svc.getNoteJson(ctx, target);
+    await requireNote(ctx, svc, target);
   } catch (err) {
     if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) throw err;
-    const suggestions = await findSimilarPaths(ctx, svc, path);
+    if (isUnindexedPath(target.path)) {
+      const hint =
+        'This tool deletes only files Obsidian indexes, whose exact name it can check. Delete this one outside Obsidian, such as in the file manager.';
+      throw notFound(err.message, { ...err.data, recovery: { hint } }, { cause: err });
+    }
+    const suggestions = await findSimilarPaths(ctx, svc, target.path);
     if (suggestions.length === 0) throw err;
     throw notFound(
       didYouMean(err.message, suggestions),
@@ -70,7 +77,6 @@ async function readExactNote(ctx: Context, svc: ObsidianService, path: string): 
       { cause: err, literals: suggestions },
     );
   }
-  return await svc.getNoteContent(ctx, target);
 }
 
 /**
@@ -126,7 +132,7 @@ export function buildDeleteNoteTool({ elicitation }: { elicitation: boolean }) {
         reason: 'note_missing',
         thrownBy: 'service',
         code: JsonRpcErrorCode.NotFound,
-        when: 'No note has exactly this vault path, letter case included. Near matches in the same folder, such as a different-case spelling, are listed in `suggestions` and never deleted in its place.',
+        when: 'No note has exactly this vault path, letter case included, or the path holds a name that starts with a dot, which Obsidian does not index. Near matches, such as a different-case spelling of the file or a folder, are listed in `suggestions` and never deleted in its place.',
         recovery:
           'Verify the path with obsidian_list_notes or use obsidian_search_notes to locate the note. Deletes match the path exactly, letter case included; pass a path from `suggestions` as given.',
       },
@@ -215,60 +221,81 @@ export function buildDeleteNoteTool({ elicitation }: { elicitation: boolean }) {
       svc.policy.assertWritable(path, pathTarget.resolvedFrom);
 
       /**
-       * The read runs in both modes: it throws `path_is_directory` for a folder,
-       * which the DELETE would remove with everything inside it, and
-       * `note_missing` when no note has exactly this path — already gone, or a
-       * case variant of one (see `readExactNote`). With the confirmation on, it
-       * also serves the prompt and the record: the bytes the user is told
-       * they're destroying, and the hash a later round must still match.
+       * One turn from the check on the note through the DELETE, so no
+       * other call writes to it in between. Asking for the confirmation ends
+       * this round, and the turn with it: nothing is held while the user
+       * decides, and the round that carries the answer reads the note again.
        */
-      const content = await readExactNote(ctx, svc, path);
-      const previousSizeInBytes = Buffer.byteLength(content);
-
-      if (elicitation) {
-        const expected = {
-          operation: OPERATION,
-          clientId: ctx.auth?.clientId ?? '',
-          subject: ctx.auth?.sub ?? '',
-          target: path,
-          contentHash: createHash('sha256').update(content).digest('hex'),
-        };
-        const matches = record !== null && isDeepStrictEqual(record, expected);
-
+      return await svc.withTurn(ctx, [path], async () => {
         /**
-         * A declined or cancelled prompt the user was actually shown is a dead
-         * end, not a round to retry — re-asking would burn the round budget
-         * until the client gives up.
+         * The check runs in both modes: it throws `path_is_directory` for a
+         * folder, which the DELETE would remove with everything inside it, and
+         * `note_missing` when no note has exactly this path — already gone, or a
+         * case variant of one (see `requireExactNote`). The size is the file's on
+         * disk, since decoded text has another length for an image, or a note
+         * with a byte-order mark.
          */
-        const view = ctx.inputs.view('confirm');
-        if (matches && view.kind === 'elicit' && view.action !== 'accept') {
-          throw ctx.fail('cancelled', `User sent '${view.action}' for the deletion confirmation.`, {
-            path,
-          });
+        const exact: PathTarget = { type: 'path', path };
+        await requireExactNote(ctx, svc, exact);
+        const previousSizeInBytes = await svc.getSize(ctx, exact);
+
+        if (elicitation) {
+          /**
+           * What the user is told they're destroying, hashed so a later round can
+           * tell it is still that. A raw read: note JSON serves `cachedRead`, which
+           * lags a change made outside Obsidian (sync, git, another editor) until
+           * its file watcher fires, so a hash of it could match a consent record
+           * for text the file no longer holds.
+           */
+          const content = await svc.getNoteContent(ctx, exact);
+          const expected = {
+            operation: OPERATION,
+            clientId: ctx.auth?.clientId ?? '',
+            subject: ctx.auth?.sub ?? '',
+            target: path,
+            contentHash: createHash('sha256').update(content).digest('hex'),
+          };
+          const matches = record !== null && isDeepStrictEqual(record, expected);
+
+          /**
+           * A declined or cancelled prompt the user was actually shown is a dead
+           * end, not a round to retry — re-asking would burn the round budget
+           * until the client gives up.
+           */
+          const view = ctx.inputs.view('confirm');
+          if (matches && view.kind === 'elicit' && view.action !== 'accept') {
+            throw ctx.fail(
+              'cancelled',
+              `User sent '${view.action}' for the deletion confirmation.`,
+              {
+                path,
+              },
+            );
+          }
+
+          const answer = matches ? ctx.inputs.accepted('confirm', DeleteConfirmation) : undefined;
+          if (!answer) {
+            const fresh = randomUUID();
+            await ctx.state.set(`consent/${fresh}`, expected, { ttl: CONSENT_TTL_SECONDS });
+            return ctx.requestInput({
+              inputRequests: {
+                confirm: inputRequired.elicit({
+                  message: `Permanently delete '${path}' (${previousSizeInBytes} bytes)? This cannot be undone via the API; recovery would require Obsidian's local trash.`,
+                  requestedSchema: DeleteConfirmation,
+                }),
+              },
+              requestState: fresh,
+            });
+          }
+
+          if (!answer.confirm) {
+            throw ctx.fail('cancelled', 'Deletion cancelled by user.', { path });
+          }
         }
 
-        const answer = matches ? ctx.inputs.accepted('confirm', DeleteConfirmation) : undefined;
-        if (!answer) {
-          const fresh = randomUUID();
-          await ctx.state.set(`consent/${fresh}`, expected, { ttl: CONSENT_TTL_SECONDS });
-          return ctx.requestInput({
-            inputRequests: {
-              confirm: inputRequired.elicit({
-                message: `Permanently delete '${path}' (${previousSizeInBytes} bytes)? This cannot be undone via the API; recovery would require Obsidian's local trash.`,
-                requestedSchema: DeleteConfirmation,
-              }),
-            },
-            requestState: fresh,
-          });
-        }
-
-        if (!answer.confirm) {
-          throw ctx.fail('cancelled', 'Deletion cancelled by user.', { path });
-        }
-      }
-
-      await svc.deleteNote(ctx, pathTarget);
-      return { path, deleted: true, previousSizeInBytes, currentSizeInBytes: 0 };
+        await svc.deleteNote(ctx, pathTarget);
+        return { path, deleted: true, previousSizeInBytes, currentSizeInBytes: 0 };
+      });
     },
 
     format: (result) => [

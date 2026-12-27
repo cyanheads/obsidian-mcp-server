@@ -42,6 +42,7 @@ import {
   noteJson,
   rejectionOf,
 } from '../helpers.js';
+import { installNoteVault, withByteOrderMark } from '../note-vault.js';
 
 type AuthContext = NonNullable<Context['auth']>;
 type MockOptions = NonNullable<Parameters<typeof createMockContext>[0]>;
@@ -83,7 +84,7 @@ interface VaultOptions {
  * An in-memory vault behind a real `ObsidianService`: `GET` and `HEAD` answer
  * a note the way the Local REST API does (with `Content-Disposition` and
  * `Content-Length`, and as `note+json` when asked for it), `DELETE` removes
- * it, and `GET /vault/<dir>/` lists a folder. `deleted` records every path a
+ * it, and `GET /vault/<dir>/` lists a folder, exact name only. `deleted` records every path a
  * DELETE reached; `requests` records every request as `METHOD pathname`.
  * `/active/` and `/periodic/daily/` answer the note `active` / `daily` names.
  */
@@ -121,10 +122,10 @@ function installVault(
     const wantsJson = new Headers(init.headers).get('accept')?.includes('json') ?? false;
     if (requested.endsWith('/') || requested === '') {
       const files = Object.keys(notes)
-        .filter((p) => p.startsWith(requested) && !p.slice(requested.length).includes('/'))
-        .map((p) => p.slice(requested.length));
-      return mockResponse(JSON.stringify({ files }), {
-        status: 200,
+        .filter((p) => p.startsWith(requested))
+        .map((p) => /^[^/]*\/?/.exec(p.slice(requested.length))?.[0] ?? '');
+      return mockResponse(JSON.stringify({ files: [...new Set(files)] }), {
+        status: files.length > 0 ? 200 : 404,
         headers: { 'content-type': 'application/json' },
       });
     }
@@ -134,6 +135,18 @@ function installVault(
         : undefined;
     const path = folded ?? requested;
     const content = notes[path];
+    const onDisk = Object.keys(notes).some((p) => p.toLowerCase() === requested.toLowerCase());
+    if (
+      opts.caseFolding &&
+      wantsJson &&
+      onDisk &&
+      (content === undefined || /(^|\/)\./.test(path))
+    ) {
+      return mockResponse(null, {
+        status: /[^/]\.[^/.]+$/.test(requested) ? 404 : 500,
+        headers: { 'content-disposition': `attachment; filename="${path}"` },
+      });
+    }
     if (content === undefined) {
       return mockResponse(JSON.stringify({ message: 'Not Found', errorCode: 40400 }), {
         status: 404,
@@ -638,7 +651,7 @@ describe('obsidian_delete_note with the confirmation off (the default build)', (
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'path_is_directory', path: 'Inbox' },
     });
-    expect(requests).toEqual(['GET /vault/Inbox']);
+    expect(requests).toEqual(['HEAD /vault/Inbox']);
   });
 
   it('throws note_missing for a path that is already gone and sends no DELETE', async () => {
@@ -690,6 +703,52 @@ describe('obsidian_delete_note on a case-folding filesystem', () => {
       expect(vault.requests.filter((r) => r.startsWith('DELETE'))).toEqual([]);
       expect(vault.notes[REAL]).toBe(NOTE_BODY);
       expect((await ctx.state.list('consent/')).items).toEqual([]);
+    },
+  );
+
+  it.each([
+    ['a folder name', 'projects/mcp-delcase.md', REAL],
+    ['a name without an extension', 'Projects/license', 'Projects/LICENSE'],
+    ['a folder and such a name', 'projects/license', 'Projects/LICENSE'],
+  ])(
+    'a path in another letter case of %s deletes nothing and names the exact path',
+    async (_label, sent, real) => {
+      const vault = installVault({ [real]: NOTE_BODY }, { caseFolding: true });
+
+      const error = await contractErrorOf(defaultDeleteNote, {
+        target: { type: 'path', path: sent },
+      });
+
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        message: `Not found: ${sent}. Did you mean: "${real}"?`,
+        data: { reason: 'note_missing', path: sent, suggestions: [real] },
+      });
+      expect(vault.requests.filter((r) => r.startsWith('DELETE'))).toEqual([]);
+      expect(vault.notes[real]).toBe(NOTE_BODY);
+    },
+  );
+
+  it.each(['Projects/.hidden.md', '.claude/settings.json', 'Projects/.gitignore'])(
+    '%s, which Obsidian does not index, is not called missing, and stays',
+    async (path) => {
+      const vault = installVault({ [path]: NOTE_BODY }, { caseFolding: true });
+
+      const error = await contractErrorOf(defaultDeleteNote, { target: { type: 'path', path } });
+
+      expect(error).toEqual({
+        code: JsonRpcErrorCode.NotFound,
+        message: `Obsidian does not index '${path}', since it holds a name that starts with a dot.`,
+        data: {
+          path,
+          reason: 'note_missing',
+          recovery: {
+            hint: 'This tool deletes only files Obsidian indexes, whose exact name it can check. Delete this one outside Obsidian, such as in the file manager.',
+          },
+        },
+      });
+      expect(vault.requests).toEqual([`HEAD /vault/${path}`]);
+      expect(vault.notes[path]).toBe(NOTE_BODY);
     },
   );
 
@@ -787,5 +846,76 @@ describe('obsidian_delete_note on a case-folding filesystem', () => {
         hint: 'Verify the path with obsidian_list_notes or use obsidian_search_notes to locate the note. Deletes match the path exactly, letter case included; pass a path from `suggestions` as given.',
       },
     });
+  });
+});
+
+describe('obsidian_delete_note / what it reads', () => {
+  it.each([
+    ['an image', 'pic.png', Uint8Array.of(0x89, 0x50, 0xff, 0xfe, 0x00), 5],
+    ['a note with a byte-order mark', 'N.md', withByteOrderMark('# A\n'), 7],
+  ])('reports the bytes on disk of %s, in the prompt too', async (_label, path, bytes, size) => {
+    installNoteVault({ [path]: bytes });
+    const target = { type: 'path', path } as const;
+    const asked = await expectInputRequired(() => runToolContract(obsidianDeleteNote, { target }));
+    expect(asked.inputRequests?.confirm).toMatchObject({
+      params: { message: expect.stringContaining(`'${path}' (${size} bytes)`) },
+    });
+
+    const res = await runToolContract(defaultDeleteNote, { target });
+    expect(res.structuredContent).toMatchObject({ deleted: true, previousSizeInBytes: size });
+  });
+
+  it('downloads the file only to confirm what it holds', async () => {
+    const target = { type: 'path', path: 'N.md' } as const;
+    const vault = installNoteVault({ 'N.md': 'x\n' });
+    await expectInputRequired(() => runToolContract(obsidianDeleteNote, { target }));
+    expect(vault.log).toEqual(['HEAD /vault/N.md', 'HEAD /vault/N.md', 'GET /vault/N.md']);
+
+    vault.log.length = 0;
+    await runToolContract(defaultDeleteNote, { target });
+    expect(vault.log).toEqual(['HEAD /vault/N.md', 'HEAD /vault/N.md', 'DELETE /vault/N.md']);
+  });
+
+  it.each([1, 2])(
+    'gets over a failure of the request %i it makes before the delete',
+    async (nth) => {
+      const vault = installNoteVault({ 'N.md': 'x\n' });
+      let heads = 0;
+      vault.before = ({ method }) =>
+        method === 'HEAD' && ++heads === nth ? mockResponse(null, { status: 500 }) : undefined;
+      const res = await runToolContract(defaultDeleteNote, {
+        target: { type: 'path', path: 'N.md' },
+      });
+      expect(res.structuredContent).toMatchObject({ deleted: true, previousSizeInBytes: 2 });
+      expect(heads).toBe(3);
+      expect(vault.files()).toEqual([]);
+    },
+  );
+});
+
+describe('obsidian_delete_note / the turn', () => {
+  const target = { type: 'path', path: 'N.md' } as const;
+
+  it('no write lands between the read that checks the note and its DELETE', async () => {
+    const vault = installNoteVault({ 'N.md': 'x\n' });
+    await Promise.all([
+      runToolContract(defaultDeleteNote, { target }),
+      vault.service.appendToNote(createMockContext(), target, 'late\n'),
+    ]);
+    expect(vault.log).toEqual([
+      'HEAD /vault/N.md',
+      'HEAD /vault/N.md',
+      'DELETE /vault/N.md',
+      'POST /vault/N.md',
+    ]);
+  });
+
+  it('holds no turn while a confirmation is pending', async () => {
+    const vault = installNoteVault({ 'N.md': 'x\n' });
+    await expectInputRequired(() =>
+      runToolContract(buildDeleteNoteTool({ elicitation: true }), { target }),
+    );
+    await vault.service.appendToNote(createMockContext(), target, 'y\n');
+    expect(vault.text('N.md')).toBe('x\ny\n');
   });
 });

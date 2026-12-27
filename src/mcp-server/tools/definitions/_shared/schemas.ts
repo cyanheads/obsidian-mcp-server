@@ -47,7 +47,7 @@ export const SectionSchema = z.object({
     .string()
     .min(1)
     .describe(
-      'Heading, block, or frontmatter locator. Heading: the full `Parent::Child` path as `obsidian_get_note` `format: "document-map"` lists it, or a bare leaf name matched at any depth. When a bare leaf matches a top-level heading alongside nested ones, both reads and writes target that top-level heading (every match still comes back in `candidates` on reads). When a bare leaf matches several nested headings with no top-level match, a read returns the first (every full path comes back in `candidates`) and a write rejects it with `ambiguous_section`. A full path that occurs more than once in the note reads the first; a write rejects it — and rejects creating a missing child under a repeated deepest existing ancestor — with `ambiguous_section`. Block: the reference ID without the caret (e.g. "2d9b4a", not "^2d9b4a"); on reads, an isolated `^id` line after a blank line returns the preceding block through the marker. Frontmatter: the field name.',
+      'Heading, block, or frontmatter locator. Heading: the full `Parent::Child` path as `obsidian_get_note` `format: "document-map"` lists it, or a bare leaf name matched at any depth. When a bare leaf matches a top-level heading alongside nested ones, both reads and writes target that top-level heading (every match still comes back in `candidates` on reads). When a bare leaf matches several nested headings with no top-level match, a read returns the first (every full path comes back in `candidates`) and a write rejects it with `ambiguous_section`. A full path that occurs more than once in the note reads the first; a write rejects it — and rejects creating a missing child under a repeated deepest existing ancestor — with `ambiguous_section`. Block: the reference ID without the caret (e.g. "2d9b4a", not "^2d9b4a"); on a read, an ID on a list item returns that item alone, and an ID on a line of its own after a blank line returns the whole block above it, through the ID. Frontmatter: the field name, matched exactly, letter case included.',
     ),
 });
 
@@ -61,7 +61,7 @@ export const PatchOptionsSchema = z
       .boolean()
       .default(false)
       .describe(
-        'When false (default), the patch is rejected if the supplied content already appears in the target — idempotent against retries. Set to true to force-apply even when it would duplicate. Replace operations are never rejected.',
+        'Headings and blocks only. When false (default), the patch is rejected if the supplied content already appears in the target — idempotent against retries. Set to true to force-apply even when it would duplicate. Replace operations are never rejected, and neither is a frontmatter field: a repeated append adds the entry again.',
       ),
     trimTargetWhitespace: z
       .boolean()

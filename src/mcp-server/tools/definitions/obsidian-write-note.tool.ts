@@ -1,24 +1,23 @@
 /**
  * @fileoverview obsidian_write_note — create or overwrite a note (whole file)
- * or replace a single section in place via PATCH-with-replace. Idempotent.
+ * or replace the body of a single section in place. Idempotent.
  * @module mcp-server/tools/definitions/obsidian-write-note.tool
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getObsidianService } from '@/services/obsidian/obsidian-service.js';
+import { asObsidianNames, getObsidianService } from '@/services/obsidian/obsidian-service.js';
 import { scanHeadings } from '@/services/obsidian/section-extractor.js';
+import { isUnindexedPath } from './_shared/note-path.js';
 import { ContentTypeSchema, SectionSchema, TargetSchema } from './_shared/schemas.js';
-import {
-  caseVariantError,
-  findCaseVariants,
-  withCaseVariantNamed,
-} from './_shared/suggest-paths.js';
+import { sectionWriteNotice } from './_shared/section-notices.js';
+import { caseVariantError, withCaseVariantNamed } from './_shared/suggest-paths.js';
+import { creationPath, fileSpelling, settledCreation } from './_shared/whole-file-write.js';
 
 export const obsidianWriteNote = tool('obsidian_write_note', {
   description:
-    'Create or overwrite a note. With `section`, replaces just that heading/block/frontmatter section in place — use `obsidian_get_note` with `format: "document-map"` to discover available targets. Name a heading by its full `Parent::Child` path as the document map lists it, or by a bare leaf name matched at any depth. A leaf shared by several headings is rejected with `ambiguous_section`, unless one of them has no parent heading, in which case the write targets that one; a full path that occurs more than once in the note is rejected with `ambiguous_section` too. A heading section is rejected with `repeated_link_definition` when a link reference definition that repeats an earlier label sits above where it ends (for the last section, above its heading), which makes the plugin misplace the headings below it. Whole-file writes fail with `file_exists` against an existing note unless `overwrite: true`, and with `case_variant_exists` when the path differs from an existing note only in letter case on a case-insensitive filesystem (`existingPath` names the note when the folder listing shows exactly one case match) — for in-place edits, prefer `obsidian_patch_note` (sections), `obsidian_append_to_note` (append), or `obsidian_replace_in_note` (find-and-replace). For heading sections, `content` is the new body; the heading line is preserved automatically.',
+    'Create or overwrite a note. With `section`, replaces just that heading/block/frontmatter section in place — use `obsidian_get_note` with `format: "document-map"` to discover available targets. Name a heading by its full `Parent::Child` path as the document map lists it, or by a bare leaf name matched at any depth. A leaf shared by several headings is rejected with `ambiguous_section`, unless one of them has no parent heading, in which case the write targets that one; a full path that occurs more than once in the note is rejected with `ambiguous_section` too. A heading section is rejected with `repeated_link_definition` when a link reference definition that repeats an earlier label sits above where it ends (for the last section, above its heading), which makes the plugin misplace the headings below it. Whole-file writes fail with `file_exists` against an existing note unless `overwrite: true`, and with `case_variant_exists`, `overwrite: true` included, when the path differs from an existing note only in letter case or accent encoding, in a folder name or the file name, on a case-insensitive filesystem (`existingPath` names the note when the folder listings show exactly one match). A new file whose name has no extension is not a note to Obsidian, and `notice` then gives the `.md` path — for in-place edits, prefer `obsidian_patch_note` (sections), `obsidian_append_to_note` (append), or `obsidian_replace_in_note` (find-and-replace). For heading sections, `content` is the new body; the heading line is preserved automatically.',
   annotations: { idempotentHint: true, destructiveHint: true },
   input: z.object({
     target: TargetSchema.describe('Where the note lives.'),
@@ -39,7 +38,11 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
       ),
   }),
   output: z.object({
-    path: z.string().describe('Resolved vault-relative path of the note that was written.'),
+    path: z
+      .string()
+      .describe(
+        'Resolved vault-relative path of the note that was written. A new file is named as Obsidian names it: a no-break space in the path sent comes back as a plain one, accents composed, and a folder the vault already has under its own spelling.',
+      ),
     sectionTargeted: z
       .boolean()
       .describe('True when only a section was replaced; false for full-file writes.'),
@@ -65,6 +68,14 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
         'Byte size of the note after the write, read from the upstream after the operation completed. Compare against `previousSizeInBytes` and your own content length to detect unexpected upstream behavior.',
       ),
   }),
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Present when the call created a file whose name does not end in a file extension, which Obsidian does not treat as a note (names the `.md` path to use for a note, and says so when a note is already there), and when it created one in a folder the vault spells differently from the path sent (names both paths). Both can apply at once. Also present when a write to a block found its ID on the note again, letter case ignored, where a link to the ID goes instead (says how to tell the two apart).',
+      ),
+  },
   auth: ['tool:obsidian_write_note:write'],
   errors: [
     {
@@ -76,9 +87,33 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
     {
       reason: 'case_variant_exists',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Whole-file write to a path that differs from an existing note only in letter case, on a case-insensitive filesystem (macOS, Windows) where both name one file. `existingPath` names that note when the parent folder listing shows exactly one case match; it is omitted when several match, and when a file Obsidian does not index, such as a dot-file, already sits at the path.',
+      when: 'Whole-file write, with or without `overwrite`, to a path that differs from an existing note only in letter case or accent encoding, in a folder name or the file name, on a case-insensitive filesystem (macOS, Windows) where both name one file, or only in a no-break space where the note has a plain one. Nothing was written. `existingPath` names that note when the folder listings show exactly one match; it is omitted when several match, and when a file is at the path but no listing shows it under a matching name, such as one added a moment ago.',
       recovery:
         'Retry with the path in `existingPath` on the error data, which names the same file. Without `existingPath`, list the folder with obsidian_list_notes and use the spelling it shows, or choose another path.',
+    },
+    {
+      reason: 'conflict',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'A first attempt at a create failed without saying whether it applied, and the path now holds different content. Or `section` named a frontmatter field and another program kept changing the note, or left it changed after an attempt that did not say whether it applied. The message says which.',
+      recovery:
+        'Read the note with obsidian_get_note to see what it holds, then repeat the call only if the change is not in it.',
+    },
+    {
+      reason: 'reserved_name',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Whole-file write would create a file, and a folder in its path, or the file itself, is named exactly `block`, `heading`, or `frontmatter`. The Local REST API reads such a name as the start of a section address and cannot create a file there. Nothing was written. A file that is already there can be written to.',
+      recovery:
+        'To create a `.md`, `.canvas`, or `.base` file there, call obsidian_open_in_ui with `failIfMissing: false`, which creates it empty and opens it, then repeat this call with `overwrite: true`. For any other file, choose a path without that name.',
+    },
+    {
+      reason: 'json_invalid',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: '`contentType` is "json" and `content` is not one valid JSON value, such as a string without its quotes. Nothing was written.',
+      recovery:
+        'Send one JSON value: a string with its quotes (`"\\"draft\\""`, not `"draft"`), or a number, boolean, array, or object as it is. To write plain text, leave out `contentType`.',
     },
     {
       reason: 'path_forbidden',
@@ -87,6 +122,14 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
       when: 'The target path is outside OBSIDIAN_WRITE_PATHS or inside OBSIDIAN_DENY_PATHS, or OBSIDIAN_READ_ONLY=true denies all writes.',
       recovery:
         'Use a path inside the configured write scope. The error data echoes the active scope; a `denied_path` denial carries none, since the operator withholds that path.',
+    },
+    {
+      reason: 'not_text',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: '`section` was provided and the file is not UTF-8 text: a PDF, an image, or another binary file, or text in another encoding, such as a Latin-1 `.md` note. A section write would ruin it, so nothing is written. A whole-file write takes any file.',
+      recovery:
+        'Show the file to the user with obsidian_open_in_ui, or, if that fails with `unopenable_path`, ask them to open it outside Obsidian. If it is text in an older encoding, ask for it to be converted to UTF-8 outside Obsidian, then retry.',
     },
     {
       reason: 'note_missing',
@@ -162,7 +205,7 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
       reason: 'frontmatter_invalid',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Section replace targeted a note whose existing YAML frontmatter could not be parsed by the Local REST API; the file was left untouched.',
+      when: 'Section replace on a note whose YAML block does not parse, or, for a frontmatter section, holds prose or a list instead of properties, or on a property whose change would alter how another one reads, such as one that uses its anchor. The file was left untouched.',
       recovery:
         'Repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or rewrite the note with obsidian_write_note (overwrite: true), then retry.',
     },
@@ -204,60 +247,88 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
     const { path } = pathTarget;
 
     if (input.section) {
-      const previousSizeInBytes = await svc.getSize(ctx, pathTarget);
+      const { type: targetType, target } = input.section;
       const body =
         input.section.type === 'heading'
           ? stripLeadingHeading(input.content, input.section.target)
           : input.content;
-      const sectionTarget = await svc.patchNote(ctx, pathTarget, body, {
-        operation: 'replace',
-        targetType: input.section.type,
-        target: input.section.target,
-        contentType: input.contentType,
-        applyIfContentPreexists: true,
-      });
-      const currentSizeInBytes = await svc.getSize(ctx, pathTarget);
-      return {
-        path,
-        sectionTargeted: true,
-        sectionTarget,
-        created: false,
-        previousSizeInBytes,
-        currentSizeInBytes,
-      };
+      const { linkedElsewhere, otherSpellings, ...written } = await svc.writeSection(
+        ctx,
+        pathTarget,
+        body,
+        {
+          operation: 'replace',
+          targetType,
+          target,
+          contentType: input.contentType,
+          applyIfContentPreexists: true,
+        },
+      );
+      const notice = sectionWriteNotice(target, { linkedElsewhere, otherSpellings });
+      if (notice !== undefined) ctx.enrich.notice(notice);
+      return { path, sectionTargeted: true, created: false, ...written };
     }
 
-    const previousSizeInBytes = await svc.tryGetSize(ctx, pathTarget);
-    if (previousSizeInBytes !== null && !input.overwrite) {
-      /**
-       * On a case-insensitive filesystem the HEAD answers 200 for a note whose
-       * name differs only in letter case; the folder listing tells that apart
-       * from the exact note. Anything else HEAD found stays `file_exists`.
-       */
-      const { exact, variants } = await findCaseVariants(ctx, svc, path);
-      if (!exact && variants.length > 0) {
+    const target = { ...pathTarget, path: asObsidianNames(path) };
+
+    /**
+     * Refuse a file already at the path, unless it is the one the caller
+     * spelled and means to overwrite. A file no listing shows may be another
+     * spelling of a note, so `overwrite` does not reach it either.
+     */
+    const refuseExisting = async (): Promise<void> => {
+      const { exact, variants } = await fileSpelling(ctx, svc, path, target);
+      if (variants.length > 0 || (input.overwrite && !exact)) {
         const { message, data, literals } = caseVariantError(path, variants);
         throw ctx.fail('case_variant_exists', message, data, { literals });
       }
+      if (input.overwrite) return;
       throw ctx.fail('file_exists', `Note '${path}' already exists.`, {
         path,
         recovery: {
           hint: 'To modify in place, use obsidian_patch_note (surgical section edits), obsidian_append_to_note (append content), or obsidian_replace_in_note (search-and-replace). To replace the entire file, retry with overwrite: true.',
         },
       });
-    }
-
-    await withCaseVariantNamed(ctx, svc, path, () =>
-      svc.writeNote(ctx, pathTarget, input.content, input.contentType),
-    );
-    const currentSizeInBytes = await svc.getSize(ctx, pathTarget);
-    return {
-      path,
-      sectionTargeted: false,
-      created: previousSizeInBytes === null,
-      previousSizeInBytes: previousSizeInBytes ?? 0,
-      currentSizeInBytes,
     };
+
+    const written = await svc.withTurn(ctx, [target.path], async () => {
+      const previousSizeInBytes = await svc.tryGetSize(ctx, target);
+      const created = previousSizeInBytes === null;
+      if (!created) await refuseExisting();
+      const newFile = created ? await creationPath(ctx, svc, target.path) : undefined;
+      const file = newFile ? { ...target, path: newFile.path } : target;
+
+      try {
+        await withCaseVariantNamed(ctx, svc, file.path, () =>
+          svc.writeNote(ctx, file, input.content, input.contentType, {
+            create: !input.overwrite,
+            unindexed: !created && isUnindexedPath(target.path),
+          }),
+        );
+      } catch (err) {
+        // A file another program created after the check above, refused by the plugin.
+        if (err instanceof McpError && err.data?.reason === 'file_exists') await refuseExisting();
+        throw err;
+      }
+      const result = {
+        path: file.path,
+        sectionTargeted: false,
+        created,
+        previousSizeInBytes: previousSizeInBytes ?? 0,
+        currentSizeInBytes: await svc.getSize(ctx, file),
+      };
+      return { newFile, result };
+    });
+
+    if (!written.newFile) return written.result;
+    const { notice, path: createdPath } = await settledCreation(
+      ctx,
+      svc,
+      target.path,
+      written.newFile,
+    );
+    if (notice !== undefined) ctx.enrich.notice(notice);
+    return { ...written.result, path: createdPath };
   },
 
   format: (result) => [
