@@ -241,8 +241,12 @@ describe('obsidian_move_note / the folders of the destination', () => {
   it('lists a folder that exists once', async () => {
     const vault = installNoteVault({ 'Inbox/a.md': '', 'Archive/2026/x.md': '' });
     await moved('Inbox/a.md', 'Archive/2026/');
-    expect(vault.log[0]).toBe('GET /vault/Archive/2026/');
-    expect(vault.log).not.toContain('GET /vault/');
+    expect(vault.log).toEqual([
+      'GET /vault/Archive/2026/',
+      'GET /vault/Inbox/',
+      'POST /search/',
+      'MOVE /vault/Inbox/a.md',
+    ]);
   });
 
   it.each([
@@ -268,16 +272,26 @@ describe('obsidian_move_note / the folders of the destination', () => {
     },
   );
 
-  it('gives the folder notice together with the one about links', async () => {
-    const vault = installNoteVault({
-      'Inbox/Note.md': '',
-      'Archive/x.md': '',
-      'a.md': '[[Inbox/Note.md]]',
-    });
-    vault.rewritesLinks = false;
-    const { result } = await moved('Inbox/Note.md', 'archive/');
-    expect(result.notice).toContain('became `Archive/Note.md`');
-    expect(result.notice).toContain('1 note linked to the file before the move');
+  it('gives the folder notice together with the one about links, on both surfaces', async () => {
+    vi.useFakeTimers();
+    try {
+      const vault = installNoteVault({
+        'Inbox/Note.md': '',
+        'Archive/x.md': '',
+        'a.md': '[[Inbox/Note.md]]',
+      });
+      vault.rewritesLinks = false;
+      const call = moved('Inbox/Note.md', 'archive/');
+      await vi.advanceTimersByTimeAsync(3_000);
+      const { result, text } = await call;
+      const links = '1 note linked to the file before the move, and 0 do now';
+      expect(result.notice).toContain('became `Archive/Note.md`');
+      expect(result.notice).toContain(links);
+      expect(markdownText(text)).toContain('became Archive/Note.md');
+      expect(markdownText(text)).toContain(links);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('names the note already there under another spelling of its folder', async () => {
