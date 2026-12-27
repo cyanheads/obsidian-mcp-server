@@ -979,7 +979,7 @@ describe('OBSIDIAN_DENY_PATHS — deny-only service gates', () => {
     expect(upstreamHits).toBe(0);
   });
 
-  it('refuses a spelling the filesystem or Obsidian resolves into a denied folder, before any upstream call', async () => {
+  it('refuses a denied folder written with `ß`, `ẞ`, `ſ`, or a no-break space, before any upstream call', async () => {
     const svc = buildService({ denyPaths: ['strasse', 'my notes'] });
     for (const path of [
       'Stra\u00dfe/a.txt',
