@@ -9,7 +9,8 @@
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig, resetServerConfig, type ServerConfig } from '@/config/server-config.js';
-import { PathPolicy } from '@/services/obsidian/path-policy.js';
+import { PathPolicy, pathIdentity } from '@/services/obsidian/path-policy.js';
+import { expectLinearCost } from '../helpers.js';
 
 function cfg(overrides: Partial<ServerConfig> = {}): ServerConfig {
   return {
@@ -796,6 +797,99 @@ describe('OBSIDIAN_DENY_PATHS — composition with the allowlists', () => {
   });
 });
 
+/**
+ * Names one filesystem or Obsidian itself resolves to one file, and near misses
+ * that stay two. The pairs come from APFS (each created, then compared by
+ * inode) and from what Obsidian rewrites when it creates a file. Written as
+ * escapes, so an editor that normalizes the source cannot make a pair equal.
+ */
+const ONE_NAME: Array<[string, string, string]> = [
+  ['sharp s and ss', 'Stra\u00dfe', 'Strasse'],
+  ['capital sharp s and ss', 'STRA\u1e9eE', 'Strasse'],
+  ['long s and s', 'Stra\u017f\u017fe', 'Strasse'],
+  ['a ligature and its letters', '\ufb01nance', 'finance'],
+  ['an apostrophe letter and its two characters', '\u0149ote', '\u02bcnote'],
+  ['final and medial sigma', '\u03b1\u03c2', '\u03b1\u03c3'],
+  ['final sigma and capital sigma', '\u03b1\u03c2', '\u0391\u03a3'],
+  ['an iota subscript before and after a second mark', '\u1fb3\u0308', '\u03b1\u0308\u03b9'],
+  ['composed and decomposed accents', 'caf\u00e9', 'CAFE\u0301'],
+  ['a no-break space and a space', 'my\u00a0notes', 'my notes'],
+  ['a narrow no-break space and a space', 'my\u202fnotes', 'my notes'],
+];
+
+const TWO_NAMES: Array<[string, string, string]> = [
+  ['one more letter', 'Strassen', 'Strasse'],
+  ['a zero-width space', 'Str\u200basse', 'Strasse'],
+  ['a soft hyphen', 'Str\u00adasse', 'Strasse'],
+  ['a different accent', 'caf\u00e8', 'caf\u00e9'],
+  ['an ideographic space', 'my\u3000notes', 'my notes'],
+];
+
+describe('OBSIDIAN_DENY_PATHS — spellings that name one folder', () => {
+  /** A deny entry as the config parser stores it. */
+  const entry = (name: string) => name.toLowerCase().normalize('NFC');
+
+  it.each(ONE_NAME)('%s: either spelling denies the other', (_label, a, b) => {
+    for (const [denied, sent] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      const p = new PathPolicy(cfg({ denyPaths: [entry(denied)] }));
+      for (const path of [sent, `${sent}/a.txt`, `/${sent}//Deep\\b.md`]) {
+        expect(p.isReadable(path), path).toBe(false);
+        expect(p.isWritable(path), path).toBe(false);
+      }
+      expect(thrownBy(() => p.assertListable(sent)).data).toMatchObject({
+        reason: 'path_forbidden',
+        subreason: 'denied_path',
+        path: sent,
+      });
+      expect(p.filterListing('', [`${sent}/`, 'open/'])).toEqual(['open/']);
+    }
+    expect(pathIdentity(`x//${a}/n.md`)).toBe(pathIdentity(`X\\${b}/N.md`));
+  });
+
+  it.each(TWO_NAMES)('%s: neither spelling denies the other', (_label, a, b) => {
+    for (const [denied, sent] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      const p = new PathPolicy(cfg({ denyPaths: [entry(denied)] }));
+      expect(p.isReadable(`${sent}/a.txt`), sent).toBe(true);
+      expect(p.isWritable(`${sent}/a.txt`), sent).toBe(true);
+    }
+    expect(pathIdentity(a)).not.toBe(pathIdentity(b));
+  });
+
+  it('leaves an allow entry under a denied folder out of the scope, whichever way it is spelled', () => {
+    const p = new PathPolicy(
+      cfg({
+        readPaths: ['open', 'strasse/public'],
+        writePaths: ['stra\u017fse/inbox'],
+        denyPaths: ['stra\u00dfe'],
+      }),
+    );
+    expect(p.effectiveScope()).toEqual({ readable: ['open'], writable: [] });
+    expect(p.denyShadowedPaths).toEqual([
+      { variable: 'OBSIDIAN_READ_PATHS', prefix: 'strasse/public' },
+      { variable: 'OBSIDIAN_WRITE_PATHS', prefix: 'stra\u017fse/inbox' },
+    ]);
+    // The startup log prints the entry as configured, not the form it is compared in.
+    expect(p.describe().denyPaths).toEqual(['stra\u00dfe']);
+  });
+
+  it('never widens an allowlist: an equivalent spelling of a granted folder stays outside it', () => {
+    const p = new PathPolicy(cfg({ readPaths: ['strasse'], writePaths: ['kitap', 'my notes'] }));
+    expect(p.isReadable('Stra\u00dfe/a.txt')).toBe(false);
+    expect(p.isWritable('k\u0131tap/a.txt')).toBe(false);
+    expect(p.isWritable('my\u00a0notes/a.txt')).toBe(false);
+    expect(p.isReadable('STRASSE/a.txt')).toBe(true);
+    expect(p.readScopePattern()).toBe(
+      '^[/\\\\]*(?:[sS][tT][rR][aA][sS][sS][eE](?:[/\\\\]|$)|[kK\u212a][iI\u0130][tT][aA][pP](?:[/\\\\]|$)|[mM][yY] [nN][oO][tT][eE][sS](?:[/\\\\]|$))',
+    );
+  });
+});
+
 describe('OBSIDIAN_DENY_PATHS — denials', () => {
   const DENY = { denyPaths: ['private', 'journal'] };
 
@@ -1037,5 +1131,57 @@ describe('OBSIDIAN_DENY_PATHS — scope reporting', () => {
         .denyShadowedPaths,
     ).toEqual([]);
     expect(new PathPolicy(cfg({ readPaths: ['work'] })).denyShadowedPaths).toEqual([]);
+  });
+});
+
+describe('comparing a path costs time linear in its length', () => {
+  const name = (length: number) => `x${'\u0301\u0323'.repeat(length / 2)}`.slice(0, length);
+  /** Paths of about `size` characters: one name, many of the longest normalized, and many short ones. */
+  const SHAPES: Array<[string, (size: number) => string]> = [
+    ['one long name', name],
+    ['many long names', (size) => `${name(1_023)}/`.repeat(Math.ceil(size / 1_024)).slice(0, size)],
+    ['many short names', (size) => 'a/'.repeat(size / 2)],
+  ];
+
+  it.each(SHAPES)(
+    'isReadable, with no path list and with a deny list: %s',
+    async (_label, build) => {
+      const open = new PathPolicy(cfg());
+      const denying = new PathPolicy(cfg({ denyPaths: ['secret'] }));
+      await expectLinearCost(build, (path) => open.isReadable(path), 1_000);
+      await expectLinearCost(build, (path) => denying.isReadable(path), 1_000);
+    },
+  );
+
+  it.each(SHAPES)('pathIdentity: %s', async (_label, build) => {
+    await expectLinearCost(build, pathIdentity, 1_000);
+  });
+});
+
+describe('a name longer than any file can have', () => {
+  const tooLong = `${'e\u0301'.repeat(600)}.md`;
+
+  it('is denied under a denied folder, in every spelling of the folder', () => {
+    const p = new PathPolicy(cfg({ denyPaths: ['stra\u00dfe/caf\u00e9'] }));
+    for (const folder of ['Stra\u00dfe/caf\u00e9', 'STRASSE//CAFE\u0301', 'Strasse\\Caf\u00e9']) {
+      for (const path of [`${folder}/${tooLong}`, `${folder}/${tooLong}/x.md`]) {
+        expect(p.isReadable(path)).toBe(false);
+        expect(p.isWritable(path)).toBe(false);
+      }
+    }
+    expect(p.isReadable(`Open/${tooLong}`)).toBe(true);
+  });
+
+  it('is still compared without regard to letter case', () => {
+    expect(pathIdentity(`A/${tooLong}`)).toBe(pathIdentity(`a/${tooLong.toUpperCase()}`));
+  });
+
+  it('the longest name a file can have matches in either Unicode form', () => {
+    // 255 characters, each four when fully decomposed: the largest growth there is.
+    const longest = '\u1f82'.repeat(255);
+    expect(longest.normalize('NFD')).toHaveLength(1_020);
+    const p = new PathPolicy(cfg({ denyPaths: [longest.toLowerCase().normalize('NFC')] }));
+    expect(p.isReadable(`${longest.normalize('NFD')}/x.md`)).toBe(false);
+    expect(p.isReadable(`${longest.toUpperCase()}/x.md`)).toBe(false);
   });
 });

@@ -6,6 +6,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
+import { normalizeNames } from '@/services/obsidian/path-policy.js';
 
 /**
  * Boolean env flag parser. Accepts true/false/1/0/yes/no/on/off (case-insensitive);
@@ -25,10 +26,11 @@ const envBoolean = z.union([z.boolean(), z.stringbool()]);
  *   (preserves first occurrence order)
  *
  * The stored form is `PathPolicy.normalize()`'s — the form a vault path
- * reaches the plugin in — so a prefix and a candidate compare directly. A
- * prefix kept as written (`foo\bar`, `./private`, `journal//therapy`) would
- * match no vault path: a refusal for an allowlist, and a deny entry that
- * silently denies nothing.
+ * reaches the plugin in — so a prefix and a candidate compare directly. The
+ * deny list is compared by the wider `pathIdentity`, which `PathPolicy` derives
+ * from this form. A prefix kept as written (`foo\bar`, `./private`,
+ * `journal//therapy`) would match no vault path: a refusal for an allowlist,
+ * and a deny entry that silently denies nothing.
  */
 const envPathList = z
   .preprocess(
@@ -80,7 +82,7 @@ const envPathList = z
             });
             return z.NEVER;
           }
-          const normalized = segments.join('/').toLowerCase().normalize('NFC');
+          const normalized = normalizeNames(segments.join('/').toLowerCase(), 'NFC');
           if (seen.has(normalized)) continue;
           seen.add(normalized);
           out.push(normalized);
@@ -126,7 +128,7 @@ const ServerConfigSchema = z.object({
     .max(2_147_483_647)
     .default(30_000)
     .describe(
-      'Milliseconds (at most 2147483647) one attempt at a Local REST API request — headers and body — may take before it fails with `obsidian_timeout`; an Omnisearch query past it fails with `omnisearch_unreachable`. GET, PUT, and DELETE retry a timed-out attempt, and every Local REST API request one tool or resource call makes shares a budget of 45 s, or of this value when it is longer.',
+      'Milliseconds (at most 2147483647) one attempt at a Local REST API request — headers and body — may take before it fails with `obsidian_timeout`; an Omnisearch query past it fails with `omnisearch_unreachable`. GET, HEAD, PUT, and DELETE retry a timed-out attempt, and every Local REST API request one tool or resource call makes shares a budget of 45 s, or of this value when it is longer.',
     ),
   enableCommands: envBoolean
     .default(false)
@@ -134,13 +136,13 @@ const ServerConfigSchema = z.object({
       'Opt-in flag for the command-palette pair (`obsidian_list_commands` + `obsidian_execute_command`). Off by default — Obsidian commands are opaque and can be destructive.',
     ),
   readPaths: envPathList.describe(
-    'Optional vault-relative folder allowlist for read operations. Comma-separated; prefix-based with implicit recursion; case-insensitive; backslashes read as slashes, repeated and trailing slashes and `.` segments dropped, and names normalized to Unicode NFC; an entry naming the vault root (`.`) is rejected at startup. Unset = full vault.',
+    'Optional vault-relative folder allowlist for read operations. Comma-separated; prefix-based with implicit recursion; case-insensitive; backslashes read as slashes, repeated and trailing slashes and `.` segments dropped, and names normalized to Unicode NFC; an entry naming the vault root (`.`) is rejected at startup. Unset = full vault. Setting it disables obsidian_move_note.',
   ),
   writePaths: envPathList.describe(
-    'Optional vault-relative folder allowlist for write operations. Same syntax as OBSIDIAN_READ_PATHS. Write paths are implicitly readable. Unset = full vault, or the read scope when reads are restricted; paths in OBSIDIAN_DENY_PATHS stay denied.',
+    'Optional vault-relative folder allowlist for write operations. Same syntax as OBSIDIAN_READ_PATHS. Write paths are implicitly readable. Unset = full vault, or the read scope when reads are restricted; paths in OBSIDIAN_DENY_PATHS stay denied. Setting it disables obsidian_move_note.',
   ),
   denyPaths: envPathList.describe(
-    'Optional vault-relative blocklist for reads and writes alike. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists: a denied path is unreadable and unwritable, and absent from listings, search results, and tag counts. Unset = nothing denied.',
+    'Optional vault-relative blocklist for reads and writes alike. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists: a denied path is unreadable and unwritable, and absent from listings, search results, and tag counts. An entry covers every spelling the filesystem can treat as the same name: letter case, full Unicode case folding (`Strasse` also denies `Straße`), composed and decomposed accents, and a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders (`ı` and `i`, or `Straße` and `Strasse` on a case-sensitive one). Unset = nothing denied. Setting it disables obsidian_move_note.',
   ),
   readOnly: envBoolean
     .default(false)
@@ -150,7 +152,7 @@ const ServerConfigSchema = z.object({
   deleteElicitation: envBoolean
     .default(false)
     .describe(
-      'When true, `obsidian_delete_note` asks the user to confirm each delete through an elicitation round, and HTTP startup requires a stateful session (MCP_SESSION_MODE=stateless is refused) unless OBSIDIAN_READ_ONLY=true, which disables the tool. Defaults to false: the delete runs on the first call, bounded by OBSIDIAN_WRITE_PATHS and OBSIDIAN_READ_ONLY.',
+      'When true, `obsidian_delete_note` asks the user to confirm each delete through an elicitation round, and HTTP startup requires a stateful session (MCP_SESSION_MODE=stateless is refused) unless OBSIDIAN_READ_ONLY=true, which disables the tool. Defaults to false: the delete runs on the first call, bounded by OBSIDIAN_WRITE_PATHS, OBSIDIAN_DENY_PATHS, and OBSIDIAN_READ_ONLY.',
     ),
   clampLimits: envBoolean
     .default(true)

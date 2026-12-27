@@ -43,18 +43,25 @@ export interface DenyShadowedPath {
  * Constructed once from validated `ServerConfig`; the path lists arrive
  * already in `normalize()` form and deduplicated by the config parser, so
  * matching is a straight prefix-or-equal compare. The deny list wins over
- * every allow rule, write-implies-read included.
+ * every allow rule, write-implies-read included, and is compared by the wider
+ * `pathIdentity`, so a denied folder is denied under every spelling that can
+ * reach it. The allowlists are not: that comparison also joins names that can
+ * be two folders, which is safe to refuse and unsafe to grant.
  */
 export class PathPolicy {
   readonly #readPaths: readonly string[] | undefined;
   readonly #writePaths: readonly string[] | undefined;
+  /** The deny list as configured, for the startup log. */
   readonly #denyPaths: readonly string[] | undefined;
+  /** The deny list as it is compared: each entry's `pathIdentity`. */
+  readonly #denyIdentities: readonly string[] | undefined;
   readonly #readOnly: boolean;
 
   constructor(config: ServerConfig) {
     this.#readPaths = config.readPaths;
     this.#writePaths = config.writePaths;
     this.#denyPaths = config.denyPaths;
+    this.#denyIdentities = config.denyPaths?.map(pathIdentity);
     this.#readOnly = config.readOnly;
   }
 
@@ -281,7 +288,10 @@ export class PathPolicy {
   }
 
   #isDenied(candidate: string): boolean {
-    return this.#denyPaths !== undefined && matchesAny(candidate, this.#denyPaths);
+    return (
+      this.#denyIdentities !== undefined &&
+      matchesAny(pathIdentity(candidate), this.#denyIdentities)
+    );
   }
 
   /** In the configured read allowlist: everywhere without one, write paths included unless read-only. */
@@ -309,15 +319,57 @@ export class PathPolicy {
  * prefixes in: forward slashes (Windows-style `Public\sub\note.md` matches a
  * `/`-configured prefix), no empty segments (`encodeVaultPath` drops them, so
  * `a//b` is requested as `a/b`), lower case, NFC (the vault's filesystem
- * resolves NFC and NFD spellings of a name to one file).
+ * resolves NFC and NFD spellings of a name to one file). Lower-casing comes
+ * before `normalizeNames`, as the config parser applies the two.
  */
 function normalize(path: string): string {
-  return path
+  const slashed = path
     .replace(/\\/g, '/')
     .replace(/\/{2,}/g, '/')
-    .replace(/^\/+|\/+$/g, '')
-    .toLowerCase()
-    .normalize('NFC');
+    .replace(/^\/+|\/+$/g, '');
+  return normalizeNames(slashed.toLowerCase(), 'NFC');
+}
+
+/**
+ * Longest name put in a Unicode form, in UTF-16 units. A file name runs to 255,
+ * and no step of a fold makes one more than four times longer, so every name a
+ * file can have is compared in full, in any spelling.
+ */
+const MAX_NAME_UNITS = 1_024;
+
+/**
+ * `path` in Unicode `form`, one name at a time, so the cost is linear in the
+ * length of the path. A slash neither composes nor decomposes, so this equals
+ * normalizing the path whole. A name longer than {@link MAX_NAME_UNITS}, which
+ * no file has, is left as typed; the names above it are compared as always.
+ */
+export function normalizeNames(path: string, form: 'NFC' | 'NFD'): string {
+  return path
+    .split('/')
+    .map((name) => (name.length > MAX_NAME_UNITS ? name : name.normalize(form)))
+    .join('/');
+}
+
+/**
+ * A key two vault paths share whenever they can name one file: `normalize()`,
+ * then full Unicode case folding with canonical equivalence, as APFS compares
+ * names (`Straße`, `STRASSE`, and `Straſſe` are one folder there), with the two
+ * no-break spaces (U+00A0, U+202F) read as the plain space Obsidian creates a
+ * file under. Compare keys only with keys; never send one upstream.
+ *
+ * The reverse does not hold. `ı` and `i` share a key and are two names on
+ * APFS, and a case-sensitive filesystem keeps most of these pairs apart, so a
+ * shared key can refuse a path or make a write wait, and never grants access,
+ * filters a result, or picks a note.
+ *
+ * NFD on both sides of the fold, not NFC: a letter that carries an iota
+ * subscript and another mark folds to a different mark order from its composed
+ * form. Upper case expands `ß` to `SS` and joins the sigmas; lower case comes
+ * first because `ẞ` only reaches `SS` through `ß`.
+ */
+export function pathIdentity(path: string): string {
+  const spaced = normalize(path).replace(/[\u00a0\u202f]/g, ' ');
+  return normalizeNames(normalizeNames(spaced, 'NFD').toLowerCase().toUpperCase(), 'NFD');
 }
 
 /** A single character that `foldedChar` escapes with a backslash to match it literally. */
