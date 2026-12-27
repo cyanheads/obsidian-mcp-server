@@ -277,7 +277,7 @@ describe('#throwForStatus / upstream text never reaches the client', () => {
 
   it('contains the upstream body on the 404 active-file branch', async () => {
     pool
-      .intercept({ path: '/active/', method: 'POST' })
+      .intercept({ path: '/active/', method: 'GET' })
       .reply(404, POISONED_400, { headers: { 'content-type': 'application/json' } });
 
     const err = await throwsMcpError(() =>
@@ -289,7 +289,7 @@ describe('#throwForStatus / upstream text never reaches the client', () => {
   });
 
   it('contains the upstream body on the periodic_disabled 400 branch', async () => {
-    pool.intercept({ path: '/periodic/daily/', method: 'POST' }).reply(
+    pool.intercept({ path: '/periodic/daily/', method: 'GET' }).reply(
       400,
       {
         errorCode: LEAK.errorCode,
@@ -402,7 +402,7 @@ describe('#throwForStatus / periodic capability probe (issue #103)', () => {
 
   it('names the missing extension without relaying either upstream body', async () => {
     pool
-      .intercept({ path: '/periodic/daily/', method: 'POST' })
+      .intercept({ path: '/periodic/daily/', method: 'GET' })
       .reply(404, POISONED_400, { headers: { 'content-type': 'application/json' } });
     pool
       .intercept({ path: '/', method: 'GET' })
@@ -522,6 +522,9 @@ describe('#throwForStatus / the requested URL rides the cause (issue #122)', () 
  * where `path` used to hold the literal route string. The key follows the
  * route, never the status branch, so every branch is driven on every route.
  *
+ * A write to an `active` or `periodic` target resolves it with a GET first, so
+ * that read is where those two routes fail.
+ *
  * Each route is scripted with four identical replies: the GET routes are
  * retry-safe, and a 5xx there is transient, so the error that reaches the
  * assertion is the one `withRetry` surfaces after its last attempt.
@@ -556,14 +559,14 @@ describe('#throwForStatus / the identifier key follows the route (issue #130)', 
     ],
     [
       '/active/',
-      'POST',
+      'GET',
       (p) => p === '/active/',
       () => service.appendToNote(ctx, { type: 'active' }, 'c'),
       { path: '(active file)' },
     ],
     [
       '/periodic/<period>/<date>/',
-      'POST',
+      'GET',
       (p) => p === '/periodic/daily/2026/04/28/',
       () =>
         service.appendToNote(ctx, { type: 'periodic', period: 'daily', date: '2026-04-28' }, 'c'),

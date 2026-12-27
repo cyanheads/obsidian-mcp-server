@@ -5,7 +5,7 @@
  * @module mcp-server/tools/definitions/_shared/markdown
  */
 
-import { markdown } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 
 /**
  * `value` as an inline code span whose delimiter outgrows its longest backtick
@@ -15,4 +15,12 @@ import { markdown } from '@cyanheads/mcp-ts-core/utils';
  */
 export function inlineCode(value: string): string {
   return markdown().inlineCode(value).build();
+}
+
+/**
+ * Note or search text quoted inside a line: a code span, or escaped text when it
+ * holds a line break, which a code span would read back as a space.
+ */
+export function inlineLiteral(value: string): string {
+  return /[\r\n]/.test(value) ? escapeMarkdownInline(value) : inlineCode(value);
 }

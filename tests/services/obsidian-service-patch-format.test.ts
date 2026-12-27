@@ -137,6 +137,7 @@ describe('markdown-patch 2.0 on Local REST API 5.x', () => {
 
   it('carries the option flags a 2.0 instruction has, and drops Trim-Target-Whitespace', async () => {
     servePluginVersion(pool, '5.2.0');
+    serveNote('a block ^abc123\n');
     const patches = capturePatches();
 
     await service.patchNote(ctx, NOTE, 'pre ', {
@@ -157,36 +158,6 @@ describe('markdown-patch 2.0 on Local REST API 5.x', () => {
       createTargetIfMissing: true,
     });
   });
-
-  it.each([
-    ['a JSON string', 'json', '"Bye"', 'Bye'],
-    ['a JSON list', 'json', '["a","b"]', ['a', 'b']],
-    ['a JSON object', 'json', '{"x":1,"y":[true,null]}', { x: 1, y: [true, null] }],
-    ['markdown text', 'markdown', 'plain', 'plain'],
-  ] as const)(
-    'sends a frontmatter write of %s as the structured `value`',
-    async (_l, contentType, content, value) => {
-      servePluginVersion(pool, '5.2.0');
-      const patches = capturePatches();
-
-      await service.patchNote(ctx, NOTE, content, {
-        operation: 'replace',
-        targetType: 'frontmatter',
-        target: 'title',
-        contentType,
-        createTargetIfMissing: true,
-      });
-
-      expect(instructionOf(patches[0] as DispatchOpts)).toEqual({
-        targetType: 'frontmatter',
-        target: 'title',
-        operation: 'replace',
-        value,
-        createTargetIfMissing: true,
-        rejectIfContentPreexists: true,
-      });
-    },
-  );
 
   it.each([
     ['one row', '["c","d"]', [['c', 'd']]],
@@ -225,7 +196,7 @@ describe('markdown-patch 2.0 on Local REST API 5.x', () => {
       }),
     );
     expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(err.message).toContain('not valid JSON');
+    expect(err.data).toEqual({ path: 'N.md', reason: 'json_invalid' });
   });
 
   /**
@@ -353,6 +324,7 @@ describe('markdown-patch 2.0 on Local REST API 5.x', () => {
 
     it('leaves block content alone — 2.0 splices it literally', async () => {
       servePluginVersion(pool, '5.2.0');
+      serveNote('a block ^p1\n');
       const patches = capturePatches();
 
       await service.patchNote(ctx, NOTE, '\n## Heading\n', {
@@ -396,6 +368,7 @@ describe('markdown-patch 2.0 on Local REST API 5.x', () => {
 
     it('keeps a bare 404 on the PATCH as note_missing', async () => {
       servePluginVersion(pool, '5.2.0');
+      serveNote('a block ^p1\n');
       pool
         .intercept({ path: '/vault/N.md', method: 'PATCH' })
         .reply(404, { message: 'Not Found', errorCode: 40400 });
@@ -567,9 +540,9 @@ describe('table rows through an isolated block id on plugin v5.x', () => {
     expect(instructionOf(patches[0] as DispatchOpts).value).toEqual([['c', 'd']]);
   });
 
-  it('sends 2.0, without reading the note, for markdown written to an isolated id', async () => {
+  it('sends 2.0 for markdown written to an isolated id', async () => {
     servePluginVersion(pool, '5.2.0');
-    // No note read intercepted: one would surface "No mock intercept".
+    serveNote(`${TABLE}\n^tbl\n`);
     const patches = capturePatches();
 
     await service.patchNote(ctx, NOTE, ' more', { ...rows, contentType: 'markdown' });
@@ -959,25 +932,20 @@ describe('markdown heading writes on plugin v4.x', () => {
     expect(patches[0]?.body).toBe('\n- x\n');
   });
 
-  it.each([
-    ['a block', 'block', 'b1', ' x'],
-    ['a frontmatter field', 'frontmatter', 'title', 'b'],
-  ] as const)(
-    'sends a markdown write to %s as written',
-    async (_l, targetType, target, content) => {
-      servePluginVersion(pool, '4.2.0');
-      const patches = capturePatches();
+  it('sends a markdown write to a block as written', async () => {
+    servePluginVersion(pool, '4.2.0');
+    serveNote('a block ^b1\n');
+    const patches = capturePatches();
 
-      await service.patchNote(ctx, NOTE, content, {
-        operation: 'append',
-        targetType,
-        target,
-        contentType: 'markdown',
-      });
+    await service.patchNote(ctx, NOTE, ' x', {
+      operation: 'append',
+      targetType: 'block',
+      target: 'b1',
+      contentType: 'markdown',
+    });
 
-      expect(patches[0]?.body).toBe(content);
-    },
-  );
+    expect(patches[0]?.body).toBe(' x');
+  });
 
   it('sends JSON table rows under a heading as written', async () => {
     await expect(sentBody(TIGHT, '[["3","4"]]', 'T::A', { contentType: 'json' })).resolves.toBe(
@@ -1117,7 +1085,6 @@ describe('PATCH rejection classification', () => {
   });
 
   it.each([
-    ['1.x content-not-mergeable', '4.2.0', failed('content-not-mergeable'), 'cannot be merged'],
     [
       '1.x content-type-invalid-for-target',
       '4.2.0',
@@ -1148,12 +1115,6 @@ describe('PATCH rejection classification', () => {
       '5.2.0',
       failed('row ["x"] has 1 cell(s); table "tbl" has 2 column(s)'),
       'column count',
-    ],
-    [
-      '2.0 merge failure',
-      '5.2.0',
-      failed('frontmatter key "k" cannot be merged with the given value'),
-      'cannot be merged',
     ],
     [
       '2.0 malformed instruction',
@@ -1212,6 +1173,15 @@ describe('markdown-patch 1.x on Local REST API 4.x', () => {
 });
 
 describe('format negotiation', () => {
+  /** What a note with the block these writes name answers to its read, and to a PATCH. */
+  const noteOrOk = (method: string | undefined): MockResponse =>
+    method === 'GET'
+      ? mockResponse(JSON.stringify(noteJson('N.md', 'a block ^p1\n')), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'content-disposition': 'attachment' },
+        })
+      : mockResponse('', { status: 200 });
+
   it.each([
     ['a pre-release tag', '5.3.0-beta.1', '2'],
     ['a future major', '6.0.0', '2'],
@@ -1220,6 +1190,7 @@ describe('format negotiation', () => {
     ['a 4.x release', '4.0.0', '1'],
   ])('reads %s as markdown-patch %s', async (_l, self, expected) => {
     servePluginVersion(pool, self);
+    serveNote('a block ^p1\n');
     const patches = capturePatches();
 
     await service.patchNote(ctx, NOTE, 'x', {
@@ -1234,6 +1205,8 @@ describe('format negotiation', () => {
 
   it('reads the version once per service', async () => {
     servePluginVersion(pool, '5.2.0');
+    serveNote('a block ^p1\n');
+    serveNote('a block ^p1\n');
     const patches = capturePatches();
     const block = {
       operation: 'append',
@@ -1256,7 +1229,7 @@ describe('format negotiation', () => {
       readStarted = resolve;
     });
     const fetchImpl: ObsidianFetch = async (url, init) => {
-      if (new URL(url).pathname !== '/') return mockResponse('', { status: 200 });
+      if (new URL(url).pathname !== '/') return noteOrOk(init.method);
       reads++;
       if (reads > 1) {
         return mockResponse(
@@ -1335,7 +1308,8 @@ describe('format negotiation', () => {
           status: 200,
           headers: { 'content-type': 'application/json' },
         }),
-      () => mockResponse('', { status: 200 }),
+      () => noteOrOk('GET'),
+      () => noteOrOk('PATCH'),
     );
     const svc = new ObsidianService(makeTestConfig(), fetchImpl);
     const block = {
@@ -1359,6 +1333,7 @@ describe('format negotiation', () => {
       versions: { obsidian: '1.13.7', self: '5.2.0' },
       apiExtensions: [],
     });
+    serveNote('a block ^p1\n');
     capturePatches();
     pool
       .intercept({ path: '/periodic/daily/', method: 'GET' })
@@ -1625,27 +1600,19 @@ describe('a heading write below a repeated link definition', () => {
       });
     });
 
-    it.each([
-      ['5.2.0', 'block', 'p1'],
-      ['5.2.0', 'frontmatter', 'title'],
-      ['4.2.0', 'block', 'p1'],
-      ['4.2.0', 'frontmatter', 'title'],
-    ] as const)(
-      'a write to a %s target on plugin %s, reading no note',
-      async (version, targetType, target) => {
-        servePluginVersion(pool, version);
-        // No note read intercepted: one would surface "No mock intercept".
-        const patches = capturePatches();
+    it.each(['5.2.0', '4.2.0'])('a write to a block below one, on plugin %s', async (version) => {
+      servePluginVersion(pool, version);
+      serveNote(`${TOP}\na block ^p1\n`);
+      const patches = capturePatches();
 
-        await service.patchNote(ctx, NOTE, 'X', {
-          operation: 'append',
-          targetType: targetType as 'block',
-          target,
-          contentType: 'markdown',
-        });
-        expect(patches).toHaveLength(1);
-      },
-    );
+      await service.patchNote(ctx, NOTE, 'X', {
+        operation: 'append',
+        targetType: 'block',
+        target: 'p1',
+        contentType: 'markdown',
+      });
+      expect(patches).toHaveLength(1);
+    });
 
     it.each(['5.2.0', '4.2.0'])(
       'a note without a repeated definition, on plugin %s',

@@ -1,26 +1,28 @@
 /**
  * @fileoverview obsidian_replace_in_note — string/regex search-replace inside a
- * single note. Composed read → mutate → write at the service layer; replacements
- * are applied sequentially over the evolving text of whichever parts of the note
- * `scope` selects, with the frontmatter block out of scope by default.
+ * single note. Replacements are applied sequentially over the evolving text of
+ * whichever parts of the note `scope` selects, with the frontmatter block out of
+ * scope by default, as one pure edit that `ObsidianService.editNote` reads the
+ * note for and writes. A replacement that matched nothing is explained in `notice`.
  * @module mcp-server/tools/definitions/obsidian-replace-in-note.tool
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { frontmatterParseError, splice } from '@/services/obsidian/frontmatter-ops.js';
+import { frontmatterParseError, splice } from '@/services/obsidian/frontmatter-editor.js';
 import { getObsidianService } from '@/services/obsidian/obsidian-service.js';
-import { inlineCode } from './_shared/markdown.js';
+import { inlineLiteral } from './_shared/markdown.js';
 import { nameRegexSafetyIssue } from './_shared/regex-safety.js';
+import {
+  compileMatcher,
+  type Matcher,
+  missExplainer,
+  type NoteParts,
+  partsInScope,
+  REPLACE_REGEX_MAX_LENGTH,
+} from './_shared/replace-match.js';
 import { TargetSchema } from './_shared/schemas.js';
-
-/**
- * Length cap for `useRegex` patterns — higher than the 256 default for name
- * filters, since body-wide replace patterns are legitimately longer. The
- * nested-quantifier guard applies regardless of length.
- */
-const REPLACE_REGEX_MAX_LENGTH = 1024;
 
 const ReplacementSchema = z
   .object({
@@ -30,14 +32,14 @@ const ReplacementSchema = z
       .boolean()
       .default(false)
       .describe(
-        'Treat `search` as an ECMAScript regex pattern (≤1024 chars, no nested quantifiers like `(a+)+` — catastrophic-backtracking guard).',
+        'Treat `search` as an ECMAScript regex pattern (≤1024 chars, no nested quantifiers like `(a+)+` — catastrophic-backtracking guard). `^` and `$` match the ends of the body or frontmatter text, not of a line: for a line, write `(?<=^|\\n)` for `^` and `(?=\\r?\\n|$)` for `$`.',
       ),
     caseSensitive: z.boolean().default(true).describe('When false, match case-insensitively.'),
     wholeWord: z
       .boolean()
       .default(false)
       .describe(
-        'Match only at word boundaries. Applies in both literal and regex modes — the search pattern is wrapped with `\\b…\\b`.',
+        'Match only at word boundaries: a match that cuts a word in two at either end is rejected. A word is a run of letters, marks, decimal digits, and `_` in any script, so `Jos` misses `José`, while `C++` and the `foo` in `foo-bar` match. Chinese, Japanese, Korean, Thai, Lao, Khmer, and Burmese text is not split into words: `東京` misses `東京都`, and `API` matches in `使用API接口`. Applies in both literal and regex modes. A regex runs with the `u` flag here; one valid only without it, such as `foo\\-bar`, is wrapped with `\\b…\\b` instead, which knows only ASCII letters, digits, and `_`.',
       ),
     flexibleWhitespace: z
       .boolean()
@@ -50,12 +52,6 @@ const ReplacementSchema = z
   .describe('A single search/replace operation.');
 
 type Replacement = z.infer<typeof ReplacementSchema>;
-
-/** One replacement's effect on a stretch of text. */
-interface Applied {
-  count: number;
-  text: string;
-}
 
 export const obsidianReplaceInNote = tool('obsidian_replace_in_note', {
   description:
@@ -106,6 +102,14 @@ export const obsidianReplaceInNote = tool('obsidian_replace_in_note', {
         'Byte size of the note after replacements were applied. Equals `previousSizeInBytes` when no matches were found and no write was issued.',
       ),
   }),
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'One line for each replacement that matched nothing, named by its index in `replacements`: the option, `scope`, line anchor, or spelling that would have matched and how many matches it would have had, or the checks that found nothing either. Absent when every replacement matched.',
+      ),
+  },
   auth: ['tool:obsidian_replace_in_note:write'],
   errors: [
     {
@@ -131,11 +135,34 @@ export const obsidianReplaceInNote = tool('obsidian_replace_in_note', {
         'Avoid nested quantifiers like `(a+)+` or `(.*)*`. Use a simpler pattern, or set useRegex to false to match `search` as a literal string.',
     },
     {
+      reason: 'search_too_long',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A literal `search` with `caseSensitive: false`, `wholeWord: true`, or `flexibleWhitespace: true` is too long for the regex engine, which starts at tens of thousands of characters. Nothing is written.',
+      recovery:
+        'Send a shorter `search`, or copy the exact text from the note and match it with `caseSensitive: true`, `wholeWord: false`, and `flexibleWhitespace: false`, which has no length limit.',
+    },
+    {
       reason: 'frontmatter_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A `scope` of "frontmatter" or "both" produced YAML that no longer parses as a mapping of properties, or that parses but cannot be re-emitted (an alias whose anchor the replacement removed). Nothing is written — the note keeps its original bytes. The check reads the rewritten YAML only, so a replacement that renames a key or changes a scalar\'s type while still parsing is not caught by it.',
+      when: 'A `scope` of "frontmatter" or "both" produced YAML that no longer parses as a mapping of properties, or that holds an alias whose anchor the replacement removed, which leaves Obsidian no property to read. Nothing is written — the note keeps its original bytes. The check reads the rewritten YAML only, so a replacement that renames a key or changes a scalar\'s type while still parsing is not caught by it.',
       recovery:
         'Narrow the search so it cannot match inside the YAML, or leave scope at "body" and edit the property with obsidian_manage_frontmatter.',
+    },
+    {
+      reason: 'conflict',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Another program kept changing the note while the edit was being applied, or an attempt at the write failed without saying whether it applied and the note has changed since. The message says which.',
+      recovery:
+        'Read the note with obsidian_get_note to see what it holds, then repeat the call only if the change is not in it.',
+    },
+    {
+      reason: 'not_text',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The file is not UTF-8 text: a PDF, an image, or another binary file, or text in another encoding, such as a Latin-1 `.md` note. An edit would ruin it, so nothing is written.',
+      recovery:
+        'Show the file to the user with obsidian_open_in_ui, or, if that fails with `unopenable_path`, ask them to open it outside Obsidian. If it is text in an older encoding, ask for it to be converted to UTF-8 outside Obsidian, then retry.',
     },
     {
       reason: 'note_missing',
@@ -196,135 +223,121 @@ export const obsidianReplaceInNote = tool('obsidian_replace_in_note', {
 
   async handler(input, ctx) {
     const svc = getObsidianService();
-    const { target } = input;
-    // Gate write scope before reading (or in one read for active/periodic) and pin the write target.
-    const { note, pinned: pathTarget } = await svc.getWritableNoteJson(ctx, target);
-    // Delivered bytes — not note.stat.size (see ObsidianService.tryGetSize).
-    const previousSizeInBytes = Buffer.byteLength(note.content, 'utf8');
+    // Gate write scope before the read the edit is based on, and pin an active or periodic target to its note.
+    const target = await svc.resolveWritableTarget(ctx, input.target);
 
-    /**
-     * `note.content` is the whole file. Split it so each replacement runs only
-     * over the parts `scope` selects, and so the untouched half is re-attached
-     * from the original bytes rather than re-emitted.
-     */
-    const fm = splice(note.content);
-    const editFrontmatter = fm.hasFrontmatter && input.scope !== 'body';
-    const editBody = input.scope !== 'frontmatter';
-    let yamlText = fm.yamlText;
-    let body = fm.body;
+    const compile = (r: Replacement): Matcher => {
+      if (!r.useRegex) return compileMatcher(r);
+      const safetyIssue = nameRegexSafetyIssue(r.search, REPLACE_REGEX_MAX_LENGTH);
+      if (safetyIssue) {
+        throw ctx.fail('regex_unsafe', `Unsafe regex '${r.search}': ${safetyIssue}`, {
+          search: r.search,
+        });
+      }
+      try {
+        return compileMatcher(r);
+      } catch (err) {
+        throw ctx.fail(
+          'regex_invalid',
+          `Invalid regex '${r.search}': ${(err as Error).message}`,
+          { search: r.search },
+          { cause: err },
+        );
+      }
+    };
 
-    const perReplacement: Array<{
-      bodyCount: number;
-      count: number;
-      frontmatterCount: number;
-      search: string;
-    }> = [];
-    let totalReplacements = 0;
+    /** Pure: `editNote` runs it again, from the start, on a note that changed before its write. */
+    const applyReplacements = (content: string) => {
+      /**
+       * `content` is the whole file. Split it so each replacement runs only over
+       * the parts `scope` selects, and so the untouched half is re-attached from
+       * the original bytes rather than re-emitted.
+       */
+      const fm = splice(content);
+      const original: NoteParts = { frontmatter: fm.yamlText, body: fm.body };
+      const parts = { ...original };
+      const selected = partsInScope(input.scope).filter(
+        (part) => part === 'body' || fm.hasFrontmatter,
+      );
+      // Each replacement that matched nothing, with the text it ran over.
+      const missed: Array<{ index: number; parts: NoteParts; replacement: Replacement }> = [];
 
-    /**
-     * Compile once per replacement — the pattern guards fire before any text is
-     * touched — and return a function that can run over each in-scope stretch.
-     */
-    const compile = (r: Replacement): ((text: string) => Applied) => {
-      if (r.useRegex) {
-        const pattern = r.wholeWord ? `\\b(?:${r.search})\\b` : r.search;
-        const safetyIssue = nameRegexSafetyIssue(pattern, REPLACE_REGEX_MAX_LENGTH);
-        if (safetyIssue) {
-          throw ctx.fail('regex_unsafe', `Unsafe regex '${r.search}': ${safetyIssue}`, {
-            search: r.search,
-          });
-        }
-        let re: RegExp;
+      const perReplacement = input.replacements.map((r, index) => {
+        const counts = { frontmatter: 0, body: 0 };
         try {
-          re = new RegExp(pattern, `${r.replaceAll ? 'g' : ''}${r.caseSensitive ? '' : 'i'}`);
+          const matcher = compile(r);
+          for (const part of selected) {
+            counts[part] = matcher.count(parts[part]);
+            if (counts[part] === 0) continue;
+            parts[part] = matcher.replace(parts[part], r.replace);
+            // One substitution for the note, and the frontmatter comes first: a hit there is that one.
+            if (!r.replaceAll) break;
+          }
         } catch (err) {
+          // The engine's own refusal of a long pattern, which V8 makes only when it runs. It quotes the pattern, so it isn't passed on.
+          if (!(err instanceof SyntaxError)) throw err;
           throw ctx.fail(
-            'regex_invalid',
-            `Invalid regex '${r.search}': ${(err as Error).message}`,
-            { search: r.search },
-            { cause: err },
+            'search_too_long',
+            `\`replacements[${index}].search\` is ${r.search.length} characters, too long to match with \`caseSensitive: false\`, \`wholeWord: true\`, or \`flexibleWhitespace: true\`.`,
           );
         }
-        // Count separately, then apply with the string overload so $1/$2/$&
-        // capture-group references in `r.replace` are honored.
-        return (text) => {
-          const matches = text.match(re);
-          return {
-            text: text.replace(re, r.replace),
-            count: matches ? (re.global ? matches.length : 1) : 0,
-          };
+        const count = counts.frontmatter + counts.body;
+        if (count === 0) missed.push({ index, parts: { ...parts }, replacement: r });
+        return {
+          search: r.search,
+          count,
+          bodyCount: counts.body,
+          frontmatterCount: counts.frontmatter,
         };
+      });
+
+      // Validate before the write: a broken block reaching disk costs the note its
+      // properties, and Obsidian reports nothing.
+      if (parts.frontmatter !== fm.yamlText) {
+        const problem = frontmatterParseError(parts.frontmatter);
+        if (problem) {
+          throw ctx.fail(
+            'frontmatter_invalid',
+            `Replacements left the frontmatter of ${target.path} unparseable: ${problem}`,
+            { path: target.path },
+          );
+        }
       }
-      if (r.wholeWord || r.flexibleWhitespace) {
-        // Literal-with-transformations: build a regex from the escaped needle.
-        // Use the callback overload so `$1`/`$&` in `r.replace` stay literal.
-        let escaped = r.search.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
-        if (r.flexibleWhitespace) escaped = escaped.replace(/\s+/g, '\\s+');
-        if (r.wholeWord) escaped = `\\b${escaped}\\b`;
-        const re = new RegExp(escaped, `${r.replaceAll ? 'g' : ''}${r.caseSensitive ? '' : 'i'}`);
-        return (text) => {
-          let count = 0;
-          const next = text.replace(re, () => {
-            count++;
-            return r.replace;
-          });
-          return { text: next, count };
-        };
-      }
-      const replaceEach = r.caseSensitive ? replaceLiteral : replaceLiteralCaseInsensitive;
-      return (text) => {
-        let count = 0;
-        const next = replaceEach(text, r.search, r.replace, r.replaceAll, () => {
-          count++;
-        });
-        return { text: next, count };
+
+      // An empty block has no line break before its closing fence, so properties put in one bring their own.
+      const lineBreak =
+        fm.yamlText === '' && /[^\n]$/.test(parts.frontmatter) ? fm.open.slice('---'.length) : '';
+
+      return {
+        content: fm.open + parts.frontmatter + lineBreak + fm.close + parts.body,
+        missed,
+        original,
+        perReplacement,
       };
     };
 
-    for (const r of input.replacements) {
-      const apply = compile(r);
-      let frontmatterCount = 0;
-      let bodyCount = 0;
-      if (editFrontmatter) {
-        const applied = apply(yamlText);
-        yamlText = applied.text;
-        frontmatterCount = applied.count;
-      }
-      // `replaceAll: false` means one substitution for the note, and the
-      // frontmatter comes first — a hit there is that one.
-      if (editBody && (r.replaceAll || frontmatterCount === 0)) {
-        const applied = apply(body);
-        body = applied.text;
-        bodyCount = applied.count;
-      }
-      const count = frontmatterCount + bodyCount;
-      perReplacement.push({ search: r.search, count, bodyCount, frontmatterCount });
-      totalReplacements += count;
-    }
+    const { edit, note, previousSizeInBytes, currentSizeInBytes } = await svc.measureEdit(
+      ctx,
+      target,
+      applyReplacements,
+    );
 
-    // Validate before the write: a broken block reaching disk costs the note its
-    // properties, and Obsidian reports nothing.
-    if (editFrontmatter && yamlText !== fm.yamlText) {
-      const problem = frontmatterParseError(yamlText);
-      if (problem) {
-        throw ctx.fail(
-          'frontmatter_invalid',
-          `Replacements left the frontmatter of ${note.path} unparseable: ${problem}`,
-          { path: note.path },
-        );
-      }
-    }
-
-    let currentSizeInBytes = previousSizeInBytes;
-    if (totalReplacements > 0) {
-      await svc.writeNote(ctx, pathTarget, fm.open + yamlText + fm.close + body, 'markdown');
-      currentSizeInBytes = await svc.getSize(ctx, pathTarget);
+    if (edit.missed.length > 0) {
+      const explain = missExplainer(input.scope, edit.original);
+      ctx.enrich.notice(
+        edit.missed
+          .map(
+            ({ index, parts, replacement }) =>
+              `\`replacements[${index}]\` ${explain(replacement, parts)}`,
+          )
+          .join('\n'),
+      );
     }
 
     return {
-      path: note.path,
-      totalReplacements,
-      perReplacement,
+      path: note?.path ?? target.path,
+      totalReplacements: edit.perReplacement.reduce((sum, r) => sum + r.count, 0),
+      perReplacement: edit.perReplacement,
       previousSizeInBytes,
       currentSizeInBytes,
     };
@@ -339,48 +352,10 @@ export const obsidianReplaceInNote = tool('obsidian_replace_in_note', {
       '**Per replacement**',
     ];
     for (const r of result.perReplacement) {
-      // A code span reads a line break back as a space; escaped text keeps it.
-      const search = /[\r\n]/.test(r.search)
-        ? escapeMarkdownInline(r.search)
-        : inlineCode(r.search);
       lines.push(
-        `- ${search} → ${r.count} match${r.count === 1 ? '' : 'es'} (body ${r.bodyCount}, frontmatter ${r.frontmatterCount})`,
+        `- ${inlineLiteral(r.search)} → ${r.count} match${r.count === 1 ? '' : 'es'} (body ${r.bodyCount}, frontmatter ${r.frontmatterCount})`,
       );
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
-
-function replaceLiteral(
-  haystack: string,
-  needle: string,
-  replacement: string,
-  all: boolean,
-  onMatch: () => void,
-): string {
-  if (!all) {
-    const idx = haystack.indexOf(needle);
-    if (idx === -1) return haystack;
-    onMatch();
-    return haystack.slice(0, idx) + replacement + haystack.slice(idx + needle.length);
-  }
-  const parts = haystack.split(needle);
-  if (parts.length <= 1) return haystack;
-  for (let i = 0; i < parts.length - 1; i++) onMatch();
-  return parts.join(replacement);
-}
-
-function replaceLiteralCaseInsensitive(
-  haystack: string,
-  needle: string,
-  replacement: string,
-  all: boolean,
-  onMatch: () => void,
-): string {
-  const escaped = needle.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
-  const re = new RegExp(escaped, all ? 'gi' : 'i');
-  return haystack.replace(re, () => {
-    onMatch();
-    return replacement;
-  });
-}

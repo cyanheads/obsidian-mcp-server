@@ -128,13 +128,11 @@ export type Within = 0 | -1;
  * 2.0 map's raw wire-key segments (with `U+FC750` occurrence suffixes) while
  * `p.target` stays the plain `::` locator returned to callers.
  *
- * The payload rides in the carrier the target reads. Frontmatter takes a JSON
- * `value` — the parsed literal under `contentType: "json"`, the text itself
- * otherwise, which is what the 1.x format made of a markdown body. A block
- * under `json` takes table rows as a `value`; a single row is wrapped, as 1.x
- * accepted it bare. Everything else is literal `content`. (Rows under a
- * heading have no 2.0 form and go out as 1.x — see the service's
- * `#wireFormat`.)
+ * The payload rides in the carrier the target reads. A block under `json` takes
+ * table rows as a `value`; a single row is wrapped, as 1.x accepted it bare.
+ * Everything else is literal `content`. (Rows under a heading have no 2.0 form
+ * and go out as 1.x — see the service's `#wireFormat`. A property never goes
+ * out as an instruction: the service edits it itself.)
  *
  * With `within`, a heading append or prepend addresses that one body block at
  * `content` scope instead of the section, and 2.0 splices the content at the
@@ -153,18 +151,15 @@ export function v2Instruction(
   headingTarget?: readonly string[],
 ): V2Instruction {
   const json = p.contentType === 'json';
-  const payload =
-    p.targetType === 'frontmatter'
-      ? { value: json ? parseJsonContent(content) : content }
-      : json
-        ? { value: asTableRows(parseJsonContent(content)) }
-        : within === undefined
-          ? { content }
-          : {
-              scope: 'content' as const,
-              within,
-              content: within === 0 ? `${content}\n` : `\n${content}`,
-            };
+  const payload = json
+    ? { value: asTableRows(parseJsonContent(content)) }
+    : within === undefined
+      ? { content }
+      : {
+          scope: 'content' as const,
+          within,
+          content: within === 0 ? `${content}\n` : `\n${content}`,
+        };
   return {
     targetType: p.targetType,
     target:
@@ -196,13 +191,14 @@ export function canonicalContent(content: string): string {
     .trimEnd();
 }
 
-function parseJsonContent(content: string): unknown {
+/** The value a write sent as `contentType: "json"` carries. Fails `json_invalid`, naming the note at `path` when it is given. */
+export function parseJsonContent(content: string, path?: string): unknown {
   try {
     return JSON.parse(content);
   } catch (cause) {
     throw validationError(
-      '`content` is not valid JSON. With `contentType: "json"`, `content` must be a JSON literal — quote a string (`"\\"draft\\""`, not `"draft"`); numbers, booleans, arrays, and objects pass as written.',
-      {},
+      '`content` is not valid JSON, so nothing was written.',
+      { ...(path === undefined ? {} : { path }), reason: 'json_invalid' },
       { cause },
     );
   }

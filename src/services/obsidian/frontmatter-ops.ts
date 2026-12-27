@@ -1,211 +1,35 @@
 /**
- * @fileoverview Read-modify-write helpers for the YAML frontmatter block of a
- * note's raw content. Used by the composed manage-frontmatter / manage-tags
- * tools when the upstream Local REST API has no single-call equivalent. Also
- * holds the wikilink span rule (`wikilinkCloser`) that the inline tag reader
- * and `obsidian_get_note`'s outgoing-link parser share.
+ * @fileoverview Tag edits over a note's raw content, in its frontmatter and its
+ * inline `#tag` syntax, for the manage-tags tool. Frontmatter goes through
+ * `frontmatter-editor.ts`. Also holds the wikilink span rule (`wikilinkCloser`)
+ * that the inline tag reader and `obsidian_get_note`'s outgoing-link parser
+ * share.
  * @module services/obsidian/frontmatter-ops
  */
 
-import { type Document, isMap, isScalar, isSeq, parseDocument, Scalar, type YAMLSeq } from 'yaml';
+import {
+  editProperty,
+  otherSpellings,
+  type PropertyEdit,
+  propertiesIn,
+  readFrontmatter,
+  splice,
+  tagsProperty,
+} from './frontmatter-editor.js';
 import { HTML_TAG_SOURCE, scanBlocks } from './markdown-blocks.js';
-
-/**
- * The outcome of a frontmatter mutation. A block that cannot be re-emitted
- * faithfully is reported as a value rather than written or thrown: these
- * helpers back a read-modify-write, so "cannot" means the caller would
- * otherwise hand the vault a note with properties it never asked to change —
- * or lose the block outright. The handlers turn `ok: false` into a typed,
- * declared tool error and issue no write.
- */
-export type FrontmatterEdit = { ok: true; content: string } | { ok: false; problem: string };
-
-/**
- * The one frontmatter boundary: an opening `---` alone on the first line, YAML,
- * then a `---` that starts its own line. The YAML span and the newline that
- * separates it from the closing fence are one atomic optional unit, so an empty
- * block (`---` immediately followed by `---`) matches while a `---` sitting
- * mid-scalar still cannot close the block — making the separator newline
- * independently optional would close `key: a---b` at the `---` inside it.
- */
-const FM_RE = /^(---\r?\n)(?:([\s\S]*?)\r?\n)?(?:---\r?\n?)/;
-
-/** The two halves of a note: its raw frontmatter prefix and everything after it. */
-export interface Splice {
-  /** Everything after the closing fence. The whole file when `hasFrontmatter` is false. */
-  body: string;
-  /** Closing fence with the newlines around it. Empty when `hasFrontmatter` is false. */
-  close: string;
-  hasFrontmatter: boolean;
-  /** Opening fence and its newline. Empty when `hasFrontmatter` is false. */
-  open: string;
-  /** The frontmatter prefix verbatim — `open + yamlText + close`, and `''` when there is none. */
-  raw: string;
-  /** YAML text between the `---` fences. Empty when `hasFrontmatter` is false. */
-  yamlText: string;
-}
-
-/**
- * Split a note into its raw frontmatter prefix and its body. `raw + body`
- * reconstructs the input byte for byte, which is what makes this the primitive
- * for body-scoped mutations: rebuild with the original `raw` and the frontmatter
- * block is untouched by construction. Rebuilding through `serializeFrontmatter`
- * would instead re-emit the YAML and can reformat scalars nobody asked to change.
- *
- * A file whose fence is never closed, whose `---` sits below the first line, or
- * whose opening `---` carries trailing whitespace has no frontmatter — the whole
- * thing is body, which is also how Obsidian reads each of those shapes. An empty
- * block is a block: `---` immediately followed by `---` splits with an empty
- * `yamlText`, matching the properties block Obsidian reads there.
- */
-export function splice(content: string): Splice {
-  const m = FM_RE.exec(content);
-  if (!m) {
-    return { hasFrontmatter: false, raw: '', open: '', yamlText: '', close: '', body: content };
-  }
-  const raw = m[0];
-  const open = m[1] ?? '';
-  const yamlText = m[2] ?? '';
-  return {
-    hasFrontmatter: true,
-    raw,
-    open,
-    yamlText,
-    /**
-     * Sliced rather than taken from the closing-fence capture: the separator
-     * newline belongs to `close` when there is YAML and does not exist at all
-     * for an empty block, and slicing keeps `open + yamlText + close === raw`
-     * in both shapes.
-     */
-    close: raw.slice(open.length + yamlText.length),
-    body: content.slice(raw.length),
-  };
-}
-
-/**
- * Describe why `yamlText` is not usable as a frontmatter block, or `undefined`
- * when it is. Catches YAML that no longer parses, YAML that parses to
- * something other than a mapping — the two states in which Obsidian reads no
- * properties at all — and YAML that parses but cannot be emitted again.
- *
- * That last one is its own class: an unresolved alias (`bad: *missing`) is
- * accepted by `parseDocument` with an empty `doc.errors` and refused only by
- * the emitter, so the round trip is what surfaces it.
- *
- * It cannot catch an edit that stays well-formed while meaning something else:
- * a renamed key, a scalar that re-parses as a different type. Those are valid
- * YAML and pass this check.
- */
-export function frontmatterParseError(yamlText: string): string | undefined {
-  const doc = parseDocument(yamlText);
-  const first = doc.errors[0];
-  if (first) return first.message;
-  if (doc.contents !== null && !isMap(doc.contents)) {
-    return 'Frontmatter must be a YAML mapping of properties.';
-  }
-  return serializeError(doc);
-}
-
-/**
- * Options passed to `Document#toString()` so edited blocks do not wrap long
- * lines or pad untouched flow collections (`[x, y]` / `{a: 1}`).
- */
-const YAML_STRINGIFY_OPTIONS = {
-  lineWidth: 0,
-  flowCollectionPadding: false,
-} as const;
-
-/** The emitter's own complaint about `doc`, or `undefined` when it round-trips. */
-function serializeError(doc: Document): string | undefined {
-  try {
-    doc.toString(YAML_STRINGIFY_OPTIONS);
-    return;
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
-  }
-}
-
-/**
- * The line ending a rewritten block is emitted with. `doc.toString()` always
- * emits LF and the fences used to be hard-coded to it, which left a CRLF note
- * with an LF block above a CRLF body. An existing block keeps its own ending;
- * a block being created on a note that had none follows the body's first line
- * (issue #125).
- */
-function blockEol(spliced: Splice): '\n' | '\r\n' {
-  if (spliced.hasFrontmatter) return spliced.open.endsWith('\r\n') ? '\r\n' : '\n';
-  return /\r\n|\n/.exec(spliced.body)?.[0] === '\r\n' ? '\r\n' : '\n';
-}
-
-/**
- * Re-emit the parsed frontmatter document between `---` fences, preserving the
- * comments, quoting, and scalar formatting of every untouched node — the reason
- * these helpers parse with `yaml`'s CST-backed `parseDocument` and edit nodes in
- * place rather than round-tripping the block through a plain object (which drops
- * comments and rewrites untouched scalars, e.g. `date: 2026-06-29` → an ISO
- * timestamp). When no keys remain, the whole block is dropped along with the
- * whitespace-only lines that separated it from the body.
- *
- * The body is re-attached verbatim. `FM_RE` consumes the newline that closes
- * the fence line and nothing more, so the trailing separator replaces exactly
- * what was eaten — the blank line before the body (or its absence, or several
- * of them) survives the rewrite byte for byte.
- *
- * Emitting can still fail after a mutation that parsed cleanly: deleting the
- * key that owned an anchor leaves every alias to it dangling, and the emitter
- * is the only thing that notices. That is a refusal, not a throw — the caller
- * decides what to tell the user, and no write goes out either way.
- */
-function serializeFrontmatter(doc: Document, spliced: Splice): FrontmatterEdit {
-  const node = doc.contents;
-  if (!node || (isMap(node) && node.items.length === 0)) {
-    /**
-     * The block is gone, and only the whitespace-only lines that separated it
-     * from the body go with it. A blanket `^\s+` also ate the first content
-     * line's own indentation, which is what an indented code block is made of
-     * (issue #125).
-     */
-    return { ok: true, content: spliced.body.replace(/^(?:[ \t]*\r?\n)+/, '') };
-  }
-  let yamlText: string;
-  try {
-    yamlText = doc.toString(YAML_STRINGIFY_OPTIONS).trimEnd();
-  } catch (err) {
-    return { ok: false, problem: err instanceof Error ? err.message : String(err) };
-  }
-  const eol = blockEol(spliced);
-  return {
-    ok: true,
-    content: `---${eol}${yamlText.split('\n').join(eol)}${eol}---${eol}${spliced.body}`,
-  };
-}
-
-/**
- * The full file content with `key` removed from the frontmatter. A file with
- * no frontmatter, or one where the key isn't present, comes back unchanged.
- *
- * Refuses — rather than writing — when the existing block does not parse as a
- * mapping or the mutation leaves YAML that cannot be emitted. Both were silent
- * data loss before: a block the parser recovered into a single malformed key
- * was "emptied" by deleting that key, taking every sibling property and the
- * block itself with it (issue #123).
- */
-export function deleteFrontmatterKey(content: string, key: string): FrontmatterEdit {
-  const spliced = splice(content);
-  if (!spliced.hasFrontmatter) return { ok: true, content };
-  const problem = frontmatterParseError(spliced.yamlText);
-  if (problem) return { ok: false, problem };
-  const doc = parseDocument(spliced.yamlText);
-  if (!doc.has(key)) return { ok: true, content };
-  doc.delete(key);
-  return serializeFrontmatter(doc, spliced);
-}
 
 export interface TagReconcileResult {
   /** Tags actually changed (added/removed) at one or more locations. */
   applied: string[];
   /** Updated content with the requested tag mutations applied. */
   content: string;
+  /**
+   * Tags that have no exact match on the note but differ only in letter case
+   * from ones it holds, each with those spellings in note order. On `add` it
+   * covers the applied tags, against the note before the edit; on `remove`, the
+   * skipped ones.
+   */
+  otherSpellings: Array<{ spellings: string[]; tag: string }>;
   /** Tags that were already in the desired state at the targeted location(s). */
   skipped: string[];
 }
@@ -275,37 +99,84 @@ export function reconcileTags(
   // it from skipped.
   for (const t of applied) skipped.delete(t);
 
-  return { ok: true, content: updated, applied: [...applied], skipped: [...skipped] };
+  return {
+    ok: true,
+    content: updated,
+    applied: [...applied],
+    skipped: [...skipped],
+    otherSpellings: tagSpellings(content, operation === 'add' ? applied : skipped),
+  };
 }
 
+/** Each of `tags` that `content` holds only in another letter case, compared whole with its frontmatter and inline tags. */
+function tagSpellings(
+  content: string,
+  tags: ReadonlySet<string>,
+): TagReconcileResult['otherSpellings'] {
+  if (tags.size === 0) return [];
+  const present = listTagsFromContent(content, propertiesIn(content));
+  const names = [...present.frontmatter, ...present.inline];
+  return [...tags]
+    .map((tag) => ({ tag, spellings: otherSpellings(names, tag) }))
+    .filter(({ spellings }) => spellings.length > 0);
+}
+
+/**
+ * Add or remove tags in the property Obsidian takes tags from, or in a new
+ * `tags` when the note has none.
+ *
+ * A list is edited in place: `tags` is free-form YAML, and entries that aren't
+ * tags (a number, a nested map) stay, with the text and comments of every entry
+ * the call didn't name. A string (`tags: alpha beta`) or a missing property is
+ * written out as a list, the shape Obsidian's own properties editor produces.
+ */
 function mutateFrontmatterTags(
   content: string,
   tags: string[],
   operation: TagOperation,
   applied: Set<string>,
   skipped: Set<string>,
-): FrontmatterEdit {
-  const spliced = splice(content);
-  if (spliced.hasFrontmatter) {
-    const problem = frontmatterParseError(spliced.yamlText);
-    if (problem) return { ok: false, problem };
-  }
-  const doc = parseDocument(spliced.hasFrontmatter ? spliced.yamlText : '');
-  const node = isMap(doc.contents) ? doc.get('tags', true) : undefined;
-  const changed = isSeq(node)
-    ? mutateTagSeq(doc, node, tags, operation, applied, skipped)
-    : rewriteTagList(doc, node, tags, operation, applied, skipped);
+): PropertyEdit {
+  const refused = (problem: string): PropertyEdit => ({
+    ok: false,
+    reason: 'frontmatter_invalid',
+    problem,
+    otherSpellings: [],
+  });
+  const read = readFrontmatter(content);
+  if ('problem' in read) return refused(read.problem);
+  const { names, properties } =
+    read.state === 'properties' ? read : { names: [], properties: { tags: undefined } };
+  const key = tagsProperty(names) ?? 'tags';
+  const current: unknown = (properties as Record<string, unknown>)[key];
 
-  if (!changed) return { ok: true, content };
-  return serializeFrontmatter(doc, spliced);
+  const present = new Set(normalizeTagList(current));
+  const changes = planTagChanges(tags, operation, present, applied, skipped);
+  if (changes.length === 0) return { ok: true, content, otherSpellings: [] };
+
+  if (Array.isArray(current)) {
+    if (operation === 'add') {
+      return editProperty(content, key, { op: 'append', value: changes, create: false });
+    }
+    const gone = new Set(changes);
+    return editProperty(content, key, {
+      op: 'remove_items',
+      where: (item) => gone.has(normalizeTag(item) ?? ''),
+    });
+  }
+  if (typeof current === 'object' && current !== null) {
+    return refused(`\`${key}\` holds an object, not a list of tags.`);
+  }
+  if (present.size === 0) return editProperty(content, key, { op: 'delete' });
+  const kept = typeof current === 'number' || typeof current === 'boolean' ? [current] : [];
+  return editProperty(content, key, { op: 'set', value: [...kept, ...present], create: true });
 }
 
 /**
  * The tags whose state actually differs from `present`, with every tag
  * recorded as applied or skipped along the way. `present` is updated as the
  * walk goes, so a tag named twice in one call changes once and is skipped
- * thereafter — both shapes below share this bookkeeping and differ only in
- * what they then do to the document.
+ * thereafter.
  */
 function planTagChanges(
   tags: string[],
@@ -329,90 +200,17 @@ function planTagChanges(
   return changes;
 }
 
-/**
- * Edit an existing `tags:` sequence node in place.
- *
- * In place rather than `doc.set('tags', [...normalized])`: replacing the node
- * discards everything the caller never named. `tags:` is free-form YAML and a
- * vault may hold entries this server has no reading of — a number, a nested
- * map — which the normalized string set silently dropped on the next write,
- * along with the comments and quoting of every item that was not being touched
- * (issue #123).
- */
-function mutateTagSeq(
-  doc: Document,
-  seq: YAMLSeq,
-  tags: string[],
-  operation: TagOperation,
-  applied: Set<string>,
-  skipped: Set<string>,
-): boolean {
-  const present = new Set(seq.items.map(itemTag).filter((t): t is string => t !== undefined));
-  const changes = planTagChanges(tags, operation, present, applied, skipped);
-  if (changes.length === 0) return false;
-
-  for (const tag of changes) {
-    if (operation === 'add') {
-      seq.items.push(new Scalar(tag));
-      continue;
-    }
-    for (let i = seq.items.length - 1; i >= 0; i--) {
-      if (itemTag(seq.items[i]) === tag) seq.items.splice(i, 1);
-    }
-  }
-
-  /**
-   * The key goes only once nothing at all is left. A sequence still holding
-   * entries that are not string tags keeps them, and keeps the key they live
-   * under.
-   */
-  if (seq.items.length === 0) doc.delete('tags');
-  return true;
+/** The tag a list entry carries, without its `#`, or `undefined` when it holds none. */
+function normalizeTag(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  return value.replace(/^#+/, '').trim() || undefined;
 }
 
-/** The normalized tag an item carries, or `undefined` when it is not a string scalar. */
-function itemTag(item: unknown): string | undefined {
-  if (!isScalar(item) || typeof item.value !== 'string') return;
-  const tag = item.value.replace(/^#+/, '').trim();
-  return tag.length > 0 ? tag : undefined;
-}
-
-/**
- * The two shapes with no sequence node to edit: a string-valued `tags:`
- * (`tags: alpha beta`) and a note carrying no `tags` key at all. Both are
- * written out as a fresh block sequence, which is the shape Obsidian's own
- * properties editor produces.
- */
-function rewriteTagList(
-  doc: Document,
-  node: unknown,
-  tags: string[],
-  operation: TagOperation,
-  applied: Set<string>,
-  skipped: Set<string>,
-): boolean {
-  const set = new Set(normalizeTagList(isScalar(node) ? node.value : undefined));
-  if (planTagChanges(tags, operation, set, applied, skipped).length === 0) return false;
-  const ordered = [...set];
-  if (ordered.length === 0) doc.delete('tags');
-  else doc.set('tags', ordered);
-  return true;
-}
-
+/** The tags a `tags` value holds: a list's string entries, or the words of a string. */
 function normalizeTagList(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    return value
-      .filter((v): v is string => typeof v === 'string')
-      .map((v) => v.replace(/^#+/, '').trim())
-      .filter((v) => v.length > 0);
-  }
-  if (typeof value === 'string') {
-    return value
-      .split(/[\s,]+/)
-      .map((v) => v.replace(/^#+/, '').trim())
-      .filter((v) => v.length > 0);
-  }
-  return [];
+  const entries = typeof value === 'string' ? value.split(/[\s,]+/) : value;
+  if (!Array.isArray(entries)) return [];
+  return entries.map(normalizeTag).filter((tag) => tag !== undefined);
 }
 
 /**
@@ -776,9 +574,9 @@ function mutateInlineTags(
          * least the tag itself, so this terminates.
          */
         for (
-          let next = s.text.replace(TAG_CHAIN_SPACED, remove);
+          let next = replaceChains(s.text, remove);
           next !== s.text;
-          next = s.text.replace(TAG_CHAIN_SPACED, remove)
+          next = replaceChains(s.text, remove)
         ) {
           s.text = next;
           found = true;
@@ -824,22 +622,45 @@ interface Segment {
   text: string;
 }
 
-/**
- * A `TAG_CHAIN` replacer that drops every tag named `tag` from a chain and
- * keeps the rest. Chains are split at `#` rather than matched against the
- * name, so removing `caf` cannot strip the front off `#café`. A chain that
- * loses all its tags takes one adjacent space with it, per `removeAt`.
- */
-function removeFromChain(
-  tag: string,
-): (
+/** Rewrites one `TAG_CHAIN_SPACED` match; the match itself leaves the chain as it is. */
+type ChainReplacer = (
   full: string,
   leading: string,
   chain: string,
   trailing: string,
   offset: number,
   whole: string,
-) => string {
+) => string;
+
+/**
+ * One pass of `replace` over the tag chains in `text`. A chain it leaves as it
+ * is gives back the space after it, which is the left boundary of a tag that
+ * follows.
+ */
+function replaceChains(text: string, replace: ChainReplacer): string {
+  let out = '';
+  let from = 0;
+  TAG_CHAIN_SPACED.lastIndex = 0;
+  for (let m = TAG_CHAIN_SPACED.exec(text); m; m = TAG_CHAIN_SPACED.exec(text)) {
+    const [full, leading = '', chain = '', trailing = ''] = m;
+    const next = replace(full, leading, chain, trailing, m.index, text);
+    if (next === full) {
+      TAG_CHAIN_SPACED.lastIndex -= trailing.length;
+    } else {
+      out += text.slice(from, m.index) + next;
+      from = TAG_CHAIN_SPACED.lastIndex;
+    }
+  }
+  return out + text.slice(from);
+}
+
+/**
+ * A `replaceChains` replacer that drops every tag named `tag` from a chain and
+ * keeps the rest. Chains are split at `#` rather than matched against the
+ * name, so removing `caf` cannot strip the front off `#café`. A chain that
+ * loses all its tags takes one adjacent space with it, per `removeAt`.
+ */
+function removeFromChain(tag: string): ChainReplacer {
   return (full, leading, chain, trailing, offset, whole) => {
     const names = chain.slice(1).split('#');
     const tagged = chainTags(chain).length;
@@ -1130,7 +951,8 @@ function underscoreMarks(
 }
 
 /**
- * Read-only helpers for `obsidian_manage_tags list`. Inline tags are read from
+ * Read-only helpers for `obsidian_manage_tags list`. Frontmatter tags come from
+ * the property Obsidian takes them from (`tagsProperty`). Inline tags are read from
  * the body only, and through the same protected-segment split and left boundary
  * a removal uses, so what `list` reports is exactly what `remove` can reach — a
  * `#` inside a YAML scalar, code, an HTML block or comment, math, an image, or
@@ -1145,8 +967,9 @@ export function listTagsFromContent(
   frontmatter: string[];
   inline: string[];
 } {
+  const key = tagsProperty(Object.keys(frontmatter));
   return {
-    frontmatter: normalizeTagList(frontmatter.tags),
+    frontmatter: key === undefined ? [] : normalizeTagList(frontmatter[key]),
     inline: inlineTags(splitProtectedSegments(splice(content).body)),
   };
 }

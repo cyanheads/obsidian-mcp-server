@@ -45,7 +45,7 @@ const HOST = 'vault-host-t176q.test';
 const BASE_URL = `http://${HOST}:27123`;
 
 const HINT =
-  'Obsidian may be busy or not responding. Retry a read as it is; a write may have applied before the timeout, so read the note before repeating one. If it keeps timing out, check that Obsidian responds, or raise OBSIDIAN_REQUEST_TIMEOUT_MS (a value above 45 s also extends the 45 s budget the requests of one call share).';
+  'Obsidian may be busy or not responding. Retry a read as it is; a write may have been applied, or may still be once Obsidian answers again, so read the note before repeating one, and again if it is unchanged. If it keeps timing out, check that Obsidian responds, or raise OBSIDIAN_REQUEST_TIMEOUT_MS (a value above 45 s also extends the 45 s budget the requests of one call share).';
 
 type Signal = AbortSignal | undefined;
 
@@ -95,6 +95,18 @@ const NOTE_HEAD = () =>
     status: 200,
     headers: { 'content-length': '7', 'content-disposition': 'attachment; filename="N.md"' },
   });
+
+const NOTE_WITH_BLOCK = () =>
+  json(
+    {
+      path: 'N.md',
+      content: 'para ^b1\n',
+      frontmatter: {},
+      tags: [],
+      stat: { ctime: 1, mtime: 1, size: 9 },
+    },
+    { 'content-type': 'application/vnd.olrapi.note+json' },
+  );
 
 /** How one upstream request is answered. */
 type Reply = (signal: Signal) => Promise<MockResponse>;
@@ -299,16 +311,17 @@ describe('a single-attempt request under a stalled upstream', () => {
           contentType: 'markdown',
         }),
     ],
-    ['HEAD', '/vault/N.md', (s, c) => s.tryGetSize(c, PATH_TARGET)],
+    ['HEAD', '/vault/N.md', (s, c) => s.tryGetSize(c, PATH_TARGET, { retry: false })],
   ];
 
   it.each(singleAttempt)(
     'a %s to %s makes one attempt, cut off at the timeout',
     async (method, path, run) => {
-      // The PATCH first reads the plugin's report for its markdown-patch format.
-      const { calls, fetchImpl } = routedFetch((m, p) =>
-        m === 'GET' && p === '/' ? async () => PLUGIN_REPORT() : NEVER,
-      );
+      // The PATCH first reads the plugin's report for its markdown-patch format, then the note.
+      const { calls, fetchImpl } = routedFetch((m, p) => {
+        if (m !== 'GET') return NEVER;
+        return async () => (p === '/' ? PLUGIN_REPORT() : NOTE_WITH_BLOCK());
+      });
       const call = tracked(run(serviceOver(fetchImpl), createMockContext()));
 
       await vi.advanceTimersByTimeAsync(2_999);
@@ -565,7 +578,7 @@ describe('one budget for every request a call makes', () => {
     const call = tracked(
       (async () => {
         await svc.listTags(ctx);
-        await svc.tryGetSize(ctx, PATH_TARGET);
+        await svc.tryGetSize(ctx, PATH_TARGET, { retry: false });
       })(),
     );
 

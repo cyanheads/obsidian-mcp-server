@@ -35,6 +35,7 @@ import {
 } from '../fixtures/simple-search/simulate.js';
 import {
   deepNoteFetch,
+  expectLinearCost,
   jsonLogicVault,
   type MockResponse,
   makeTestConfig,
@@ -978,6 +979,70 @@ describe('OBSIDIAN_DENY_PATHS — deny-only service gates', () => {
     expect(upstreamHits).toBe(0);
   });
 
+  it('refuses a spelling the filesystem or Obsidian resolves into a denied folder, before any upstream call', async () => {
+    const svc = buildService({ denyPaths: ['strasse', 'my notes'] });
+    for (const path of [
+      'Stra\u00dfe/a.txt',
+      'STRA\u1e9eE/a.txt',
+      'Stra\u017f\u017fe/a.txt',
+      'my\u00a0notes/a.txt',
+    ]) {
+      const target: NoteTarget = { type: 'path', path };
+      expectWithheld(await rejectionOf<McpError>(svc.getNoteContent(ctx, target)), path, 'read');
+      expectWithheld(await rejectionOf<McpError>(svc.openInUi(ctx, path)), path, 'read');
+      expectWithheld(await rejectionOf<McpError>(svc.writeNote(ctx, target, 'x')), path, 'write');
+      const dir = path.slice(0, path.indexOf('/'));
+      expectWithheld(await rejectionOf<McpError>(svc.listFiles(ctx, dir)), dir, 'read');
+    }
+    expect(upstreamHits).toBe(0);
+  });
+
+  it('withholds a folder whose deny entry is spelled another way from listings, searches, tags, and an active read', async () => {
+    const DENY_SHARP = { denyPaths: ['stra\u00dfe'] };
+    const notes = [
+      { path: 'Open/a.md', content: 'alpha', tags: ['open'] },
+      { path: 'Strasse/s.md', content: 'alpha', tags: ['secret'] },
+    ];
+    const listed = buildService(
+      DENY_SHARP,
+      new Map([
+        [
+          '/vault/',
+          () =>
+            mockResponse(JSON.stringify({ files: ['Open/', 'Strasse/'] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+        ],
+        [
+          '/active/',
+          () =>
+            mockResponse(JSON.stringify(noteJson('Strasse/s.md', 'alpha')), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+        ],
+      ]),
+    );
+    expect(await listed.listFiles(ctx)).toEqual({ files: ['Open/'] });
+    expectWithheld(
+      await rejectionOf<McpError>(listed.getNoteJson(ctx, { type: 'active' })),
+      '(active file)',
+      'read',
+    );
+    const searched = new ObsidianService(
+      makeTestConfig(DENY_SHARP),
+      jsonLogicVault(notes).fetchImpl,
+    );
+    expect(await searched.searchJsonLogic(ctx, { in: ['alpha', { var: 'content' }] })).toEqual([
+      { filename: 'Open/a.md', result: true },
+    ]);
+    expect((await searched.searchText(ctx, 'alpha')).map((hit) => hit.filename)).toEqual([
+      'Open/a.md',
+    ]);
+    expect(await searched.listTags(ctx)).toEqual([{ name: 'open', count: 1 }]);
+  });
+
   it('reads and writes a path outside the deny list', async () => {
     const replies = new Map<string, () => MockResponse>([
       [
@@ -1398,6 +1463,7 @@ describe('pageText — a scoped text walk searched once', () => {
     expect(searched).toBe(2 * 52);
     expect(await svc.pageText(ctx, search, one.walk, 50)).toEqual({
       hits: one.hits,
+      outsidePrefix: 0,
       walk: one.walk,
     });
     expect(vault.requests).toHaveLength(searched);
@@ -1441,6 +1507,7 @@ describe('pageText — a scoped text walk searched once', () => {
     const { svc } = scoped(workNotes(51));
     expect(await svc.pageText(ctx, { ...search, query: 'absent' }, undefined, 50)).toEqual({
       hits: [],
+      outsidePrefix: 0,
     });
     const onePage = await svc.pageText(ctx, { ...search, pathPrefix: 'Work/n00' }, undefined, 50);
     expect(onePage.hits).toHaveLength(10);
@@ -1507,6 +1574,177 @@ describe('pageText — a scoped text walk searched once', () => {
     expect(again.hits).toEqual(text.hits);
     expect(again.walk).not.toBe(text.walk);
     expect(vault.requests).toHaveLength(requests + 52);
+  });
+});
+
+/**
+ * `pathPrefix` keeps the hits whose filename starts with it, compared in one
+ * form: forward slashes with no empty segment and no leading slash, NFC, lower
+ * case, a final sigma read as a plain one. `outsidePrefix` counts the hits it
+ * left out.
+ */
+describe('pageText — the pathPrefix filter', () => {
+  const NAMES = [
+    'Projects/Plan.md',
+    'Projects-old/Plan.md',
+    'Caf\u00e9/Note.md',
+    '\u039f\u0394\u039f\u03a3\u0391/n.md',
+    'v1.2/n.md',
+    '\u0131s\u0131/n.md',
+    'isi/n.md',
+    'H\u0331ama/n.md',
+    'top.md',
+  ];
+  const search = { query: 'x', contextLength: 100, maxMatchesPerHit: 2 };
+
+  /** An unscoped service whose every text search hits `names`, in that order. */
+  const unscoped = (names: readonly string[]) =>
+    new ObsidianService(makeTestConfig(), async () =>
+      mockResponse(
+        JSON.stringify(
+          names.map((filename) => ({
+            filename,
+            score: 0,
+            matches: [{ context: 'x', match: { start: 0, end: 1 } }],
+          })),
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+  /** The filenames `pathPrefix` keeps of `names`, and how many it left out. */
+  async function kept(names: readonly string[], pathPrefix: string) {
+    const page = await unscoped(names).pageText(ctx, { ...search, pathPrefix }, undefined, 50);
+    return { files: page.hits.map((h) => h.filename), outside: page.outsidePrefix };
+  }
+
+  it.each([
+    // A string prefix, not a folder: only a trailing slash limits it to one.
+    ['Proj', ['Projects/Plan.md', 'Projects-old/Plan.md']],
+    ['Projects', ['Projects/Plan.md', 'Projects-old/Plan.md']],
+    ['Projects/', ['Projects/Plan.md']],
+    ['Projects/Pl', ['Projects/Plan.md']],
+    ['top.md', ['top.md']],
+    ['v1.', ['v1.2/n.md']],
+    ['Nowhere/', []],
+    ['Projects/Plan.md/', []],
+    // Slash forms.
+    ['/Projects/', ['Projects/Plan.md']],
+    ['//Projects//', ['Projects/Plan.md']],
+    ['Projects\\', ['Projects/Plan.md']],
+    ['\\Projects\\', ['Projects/Plan.md']],
+    ['/\\/Projects/\\Pl', ['Projects/Plan.md']],
+    ['/Proj', ['Projects/Plan.md', 'Projects-old/Plan.md']],
+    // Letter case, alone and with a slash form.
+    ['projects/', ['Projects/Plan.md']],
+    ['PROJECTS/PL', ['Projects/Plan.md']],
+    ['\\PROJECTS//pl', ['Projects/Plan.md']],
+    // Either Unicode form of a name, in any case.
+    ['Caf\u00e9/', ['Caf\u00e9/Note.md']],
+    ['Cafe\u0301/', ['Caf\u00e9/Note.md']],
+    ['/CAFE\u0301\\', ['Caf\u00e9/Note.md']],
+    ['Cafe', []],
+    // Lower-casing turns a capital sigma that ends the prefix into a final one.
+    ['\u039f\u0394\u039f\u03a3', ['\u039f\u0394\u039f\u03a3\u0391/n.md']],
+    ['\u03bf\u03b4\u03bf\u03c2', ['\u039f\u0394\u039f\u03a3\u0391/n.md']],
+    // Only the lower-case letter composes with this mark, so composing comes first.
+    ['H', ['H\u0331ama/n.md']],
+    // A dotless i is not an i.
+    ['isi/', ['isi/n.md']],
+    ['\u0131s\u0131/', ['\u0131s\u0131/n.md']],
+    // Not a space-trimming filter, and three dots are no dot segment.
+    [' Projects/', []],
+    ['...', []],
+  ] as Array<[string, string[]]>)('%j keeps %j', async (pathPrefix, files) => {
+    expect(await kept(NAMES, pathPrefix)).toEqual({ files, outside: NAMES.length - files.length });
+  });
+
+  it.each(['/', '//', '\\', '\\/', ''])('%j filters nothing', async (pathPrefix) => {
+    expect(await kept(NAMES, pathPrefix)).toEqual({ files: NAMES, outside: 0 });
+  });
+
+  it('reports nothing outside when no prefix is given', async () => {
+    const page = await unscoped(NAMES).pageText(ctx, search, undefined, 50);
+    expect(page.hits).toHaveLength(NAMES.length);
+    expect(page.outsidePrefix).toBe(0);
+  });
+
+  it('returns both of two folders that differ only in letter case, whichever is asked for', async () => {
+    const names = ['Projects/a.md', 'projects/b.md', 'Projects-old/c.md'];
+    for (const pathPrefix of ['Projects/', 'projects/']) {
+      expect(await kept(names, pathPrefix)).toEqual({
+        files: ['Projects/a.md', 'projects/b.md'],
+        outside: 1,
+      });
+    }
+  });
+
+  it('keeps a file for every prefix its filename literally starts with', async () => {
+    const names = [
+      ...NAMES,
+      '\u0130stanbul/\u03a3\u0399\u03a3\u03a5\u03a6\u039f\u03a3 \u03a3.md',
+      'J\u030coe/W\u030aT\u0308.md',
+      '\u{1f4dd} Notes/\u{10400}\u1e9e.md',
+      '\ufb01le/\u01c5.md',
+    ];
+    const lost: string[] = [];
+    for (const name of names) {
+      const svc = unscoped([name]);
+      for (let end = 1; end <= name.length; end++) {
+        const pathPrefix = name.slice(0, end);
+        const page = await svc.pageText(ctx, { ...search, pathPrefix }, undefined, 50);
+        if (page.hits.length !== 1) lost.push(pathPrefix);
+      }
+    }
+    expect(lost).toEqual([]);
+  });
+
+  it.each([
+    ['one long name', '\u0301\u0323'],
+    ['slashes', '/\\'],
+    ['one-letter folders', 'a/'],
+    ['capital sigmas', '\u03a3.'],
+  ])('compares a long prefix of %s in linear time', async (_label, unit) => {
+    const svc = unscoped(['a\u1ea1.md']);
+    await expectLinearCost(
+      (size) => `a${unit.repeat(Math.ceil(size / unit.length))}`,
+      (pathPrefix) => svc.pageText(ctx, { ...search, pathPrefix }, undefined, 50),
+    );
+  });
+
+  it('reads either Unicode form of a path as long as a file system allows', async () => {
+    // 17 folders of 120 accented letters: 4,096 characters with each letter typed as two.
+    const folders = (letter: string) =>
+      Array.from({ length: 17 }, () => letter.repeat(120)).join('/');
+    const deep = `${folders('\u00e9')}/n.md`;
+    expect(folders('e\u0301')).toHaveLength(4_096);
+    expect(await kept([deep, 'top.md'], folders('e\u0301'))).toEqual({ files: [deep], outside: 1 });
+    // Longer than any path, a prefix is still compared as typed.
+    const longer = `${'A\u00e9/'.repeat(2_000)}n.md`;
+    expect(await kept([longer, 'top.md'], longer.slice(0, -4))).toEqual({
+      files: [longer],
+      outside: 1,
+    });
+  });
+
+  it('counts readable notes alone, the same for a fresh and a stored page', async () => {
+    const vault = jsonLogicVault([
+      ...Array.from({ length: 3 }, (_, i) => ({ path: `Work/a${i}.md`, content: 'x' })),
+      { path: 'Work/Sub/b.md', content: 'x' },
+      { path: 'Private/p.md', content: 'x' },
+    ]);
+    const svc = new ObsidianService(makeTestConfig({ denyPaths: ['private'] }), vault.fetchImpl);
+    const first = await svc.pageText(ctx, { ...search, pathPrefix: 'Work/a' }, undefined, 1);
+    expect(first).toMatchObject({ outsidePrefix: 1, walk: expect.any(String) });
+    expect(first.hits).toHaveLength(3);
+    const requests = vault.requests.length;
+    // The stored hits hold every folder, so another prefix is counted against all of them.
+    const other = await svc.pageText(ctx, { ...search, pathPrefix: '/WORK\\sub//' }, first.walk, 1);
+    expect(other.hits.map((h) => h.filename)).toEqual(['Work/Sub/b.md']);
+    expect(other.outsidePrefix).toBe(3);
+    const denied = await svc.pageText(ctx, { ...search, pathPrefix: 'Private/' }, first.walk, 1);
+    expect(denied).toEqual({ hits: [], outsidePrefix: 4, walk: first.walk });
+    expect(vault.requests).toHaveLength(requests);
   });
 });
 

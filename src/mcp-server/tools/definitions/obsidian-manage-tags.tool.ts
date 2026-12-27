@@ -12,12 +12,23 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { assertTakesMarkdown } from '@/services/obsidian/file-text.js';
+import {
+  propertiesIn,
+  readFrontmatter,
+  tagsProperty,
+} from '@/services/obsidian/frontmatter-editor.js';
 import {
   findInvalidTags,
   listTagsFromContent,
   reconcileTags,
+  type TagOperation,
+  type TagReconcileResult,
 } from '@/services/obsidian/frontmatter-ops.js';
-import { getObsidianService } from '@/services/obsidian/obsidian-service.js';
+import { BYTE_ORDER_MARK_BYTES, getObsidianService } from '@/services/obsidian/obsidian-service.js';
+import type { NoteJson } from '@/services/obsidian/types.js';
+import { codeSpellings, unreadableFrontmatterNotice } from './_shared/frontmatter-notices.js';
+import { composeNotices } from './_shared/limit.js';
 import { inlineCode } from './_shared/markdown.js';
 import { TargetSchema } from './_shared/schemas.js';
 
@@ -40,7 +51,9 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
     tags: z
       .array(z.string().min(1))
       .optional()
-      .describe('Tags to add or remove. Omit the leading `#`. Required for add/remove.'),
+      .describe(
+        'Tags to add or remove. Omit the leading `#`. Required for add/remove. Matched exactly, letter case included: `Draft` is not `draft`. When the note has a tag only in another letter case, `notice` names it.',
+      ),
     location: LocationSchema,
   }),
   output: z.object({
@@ -52,7 +65,11 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
             path: z.string().describe('Resolved vault-relative path.'),
             tags: z
               .object({
-                frontmatter: z.array(z.string()).describe('Tags from frontmatter `tags:` array.'),
+                frontmatter: z
+                  .array(z.string())
+                  .describe(
+                    'Tags from the frontmatter property Obsidian takes them from: the first one named `tags` in any letter case.',
+                  ),
                 inline: z.array(z.string()).describe('Tags found in inline `#tag` syntax.'),
                 all: z
                   .array(z.string())
@@ -96,6 +113,14 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
       ])
       .describe('Operation-discriminated result payload.'),
   }),
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Present when the note had a tag to add or remove only in another letter case (names each such spelling and how to remove it), or when the YAML block at the top of the note does not parse, so the properties and tags in it are missing from the result. Both can apply at once.',
+      ),
+  },
   auth: ['tool:obsidian_manage_tags:write'],
   errors: [
     {
@@ -122,9 +147,33 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
     {
       reason: 'frontmatter_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: '`location` reaches the frontmatter and the note\'s existing block does not parse as a mapping of properties, or the tag change would leave YAML that cannot be re-emitted. Nothing is written — the note keeps its original bytes, and under `location: "both"` the inline half is skipped too rather than applied on its own.',
+      when: '`location` reaches the frontmatter and the note\'s existing block does not parse as a mapping of properties, its tags property holds an object, or the tag change would alter how another property reads, such as one that uses the tags property\'s anchor. Nothing is written — the note keeps its original bytes, and under `location: "both"` the inline half is skipped too rather than applied on its own.',
       recovery:
-        'Use `location: "inline"` to tag the body without touching the block, or repair the YAML between the `---` fences and retry.',
+        'Use `location: "inline"` to change the tags in the body alone. Or edit the text between the `---` lines with obsidian_replace_in_note (scope "frontmatter") until it is valid YAML whose `tags` is a plain list that no other property refers to, then retry.',
+    },
+    {
+      reason: 'conflict',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.Conflict,
+      when: '`operation` is "add" or "remove". Another program kept changing the note while the edit was being applied, so nothing was written; or an attempt at the write failed without saying whether it applied, and the note has changed since. The message says which.',
+      recovery:
+        'Read the note with obsidian_get_note to see what it holds, then repeat the call only if the change is not in it.',
+    },
+    {
+      reason: 'not_text',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The file is not UTF-8 text: a PDF, an image, or another binary file. `add` and `remove` also refuse text in another encoding, such as a Latin-1 `.md` note, which `list` still reads. An edit would ruin it, so nothing is written.',
+      recovery:
+        'Show the file to the user with obsidian_open_in_ui, or, if that fails with `unopenable_path`, ask them to open it outside Obsidian. If it is text in an older encoding, ask for it to be converted to UTF-8 outside Obsidian, then retry.',
+    },
+    {
+      reason: 'not_markdown',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: '`add` would put a tag in a file that has no YAML block and is not Markdown (`.md`, `.markdown`, `.mdx`, `.qmd`, or `.Rmd`), such as a `.canvas`, `.base`, or `.csv` file, at any `location`. Nothing is written.',
+      recovery:
+        'Tag a Markdown note that links to the file instead. If the text belongs in the file itself, add it with obsidian_replace_in_note.',
     },
     {
       reason: 'note_missing',
@@ -188,9 +237,11 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
     const { target } = input;
 
     if (input.operation === 'list') {
-      const note = await svc.getNoteJson(ctx, target);
+      const note = await svc.getTextNote(ctx, target);
       const split = listTagsFromContent(note.content, note.frontmatter);
       const all = Array.from(new Set([...split.frontmatter, ...split.inline]));
+      const notice = unreadableFrontmatterNotice(note);
+      if (notice !== undefined) ctx.enrich.notice(notice);
       return {
         result: {
           operation: 'list' as const,
@@ -200,7 +251,8 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
       };
     }
 
-    if (!input.tags || input.tags.length === 0) {
+    const { tags, operation } = input;
+    if (!tags || tags.length === 0) {
       throw ctx.fail(
         'tags_required',
         '`tags` is required and must be non-empty for add/remove operations.',
@@ -208,74 +260,62 @@ export const obsidianManageTags = tool('obsidian_manage_tags', {
       );
     }
 
-    if (input.operation === 'add') {
-      const invalidTags = findInvalidTags(input.tags);
+    if (operation === 'add') {
+      const invalidTags = findInvalidTags(tags);
       if (invalidTags.length > 0) {
         throw ctx.fail('invalid_tag', invalidTagMessage(invalidTags), { invalidTags });
       }
     }
 
-    // Gate write scope before reading (or in one read for active/periodic) and pin the write target.
-    const { note, pinned: pathTarget } = await svc.getWritableNoteJson(ctx, target);
-
-    const reconciled = reconcileTags(note.content, input.tags, input.operation, input.location);
-    if (!reconciled.ok) {
-      if (reconciled.reason === 'invalid_tag') {
-        throw ctx.fail('invalid_tag', invalidTagMessage(reconciled.invalidTags), {
-          invalidTags: reconciled.invalidTags,
-        });
-      }
-      throw ctx.fail(
-        'frontmatter_invalid',
-        `Cannot ${input.operation} tags in ${note.path}: its frontmatter block is not safely editable — ${reconciled.problem}`,
-        { path: note.path },
+    // Gate write scope before reading, and pin the note every later request names.
+    const pathTarget = await svc.resolveWritableTarget(ctx, target);
+    return await svc.withTurn(ctx, [pathTarget.path], async () => {
+      const { byteOrderMark, edit, note, previousSizeInBytes, written } = await svc.editNote(
+        ctx,
+        pathTarget,
+        (text) => {
+          const reconciled = reconcileTags(text, tags, operation, input.location);
+          if (reconciled.ok) {
+            if (reconciled.applied.length === 0) return { ...reconciled, content: text };
+            if (operation === 'add') assertTakesMarkdown(pathTarget.path, text);
+            return reconciled;
+          }
+          if (reconciled.reason === 'invalid_tag') {
+            throw ctx.fail('invalid_tag', invalidTagMessage(reconciled.invalidTags), {
+              invalidTags: reconciled.invalidTags,
+            });
+          }
+          throw ctx.fail(
+            'frontmatter_invalid',
+            `Cannot ${operation} tags in ${pathTarget.path}: its frontmatter block is not safely editable — ${reconciled.problem}`,
+            { path: pathTarget.path },
+          );
+        },
       );
-    }
-    // Delivered bytes — not note.stat.size (see ObsidianService.tryGetSize).
-    const previousSizeInBytes = Buffer.byteLength(note.content, 'utf8');
-
-    if (reconciled.applied.length === 0) {
+      // Obsidian's own reading of the tags, taken again unless the first read still holds.
+      const after = written || !note ? await svc.getNoteJson(ctx, pathTarget) : note;
+      const notice = composeNotices(
+        spellingNotice(operation, edit.otherSpellings, edit.content),
+        unreadableFrontmatterNotice(after),
+      );
+      if (notice !== undefined) ctx.enrich.notice(notice);
+      const takenFromBody =
+        operation === 'remove' && input.location !== 'frontmatter' ? edit.applied : [];
       return {
         result: {
-          operation: input.operation,
-          path: note.path,
-          applied: reconciled.applied,
-          skipped: reconciled.skipped,
-          tags: note.tags,
-          previousSizeInBytes,
-          currentSizeInBytes: previousSizeInBytes,
-        },
-      };
-    }
-
-    await svc.writeNote(ctx, pathTarget, reconciled.content, 'markdown');
-    const after = await svc.getNoteJson(ctx, pathTarget);
-    // Delivered bytes — not after.stat.size (see ObsidianService.tryGetSize).
-    const currentSizeInBytes = Buffer.byteLength(after.content, 'utf8');
-    if (input.operation === 'add') {
-      return {
-        result: {
-          operation: 'add' as const,
+          operation,
           path: after.path,
-          applied: reconciled.applied,
-          skipped: reconciled.skipped,
-          tags: after.tags,
+          applied: edit.applied,
+          skipped: edit.skipped,
+          tags: tagsOn(edit.content, after, edit.applied, takenFromBody),
           previousSizeInBytes,
-          currentSizeInBytes,
+          // Delivered bytes — not after.stat.size (see ObsidianService.tryGetSize) — and the mark they leave out.
+          currentSizeInBytes: written
+            ? Buffer.byteLength(after.content, 'utf8') + (byteOrderMark ? BYTE_ORDER_MARK_BYTES : 0)
+            : previousSizeInBytes,
         },
       };
-    }
-    return {
-      result: {
-        operation: 'remove' as const,
-        path: after.path,
-        applied: reconciled.applied,
-        skipped: reconciled.skipped,
-        tags: after.tags,
-        previousSizeInBytes,
-        currentSizeInBytes,
-      },
-    };
+    });
   },
 
   format: ({ result }) => {
@@ -306,4 +346,68 @@ function formatTags(tags: string[]): string {
 
 function invalidTagMessage(invalidTags: readonly string[]): string {
   return `Cannot add invalid tag${invalidTags.length === 1 ? '' : 's'}: ${invalidTags.map((t) => JSON.stringify(t)).join(', ')}.`;
+}
+
+/**
+ * Every tag on a note whose text is `text`: Obsidian's reading in `note`,
+ * corrected where it is known to be wrong. Right after a write, note JSON can
+ * still answer with the properties and tags of the text before it, and the
+ * plugin lists the frontmatter tags of an exact `tags` list only, even when
+ * Obsidian takes them from a `Tags` above it.
+ *
+ * So a tag the text doesn't hold is left out when the answer's own frontmatter
+ * still has it or this call took it `takenFromBody`, and the text's frontmatter
+ * tags and the `applied` ones it holds are put in. Every other difference is
+ * Obsidian's to decide: it counts the string `tags: a` but no word of
+ * `tags: a, b`, and it reads some inline tags that `listTagsFromContent` doesn't.
+ */
+function tagsOn(
+  text: string,
+  note: NoteJson,
+  applied: readonly string[],
+  takenFromBody: readonly string[],
+): string[] {
+  const properties = propertiesIn(text);
+  const { frontmatter, inline } = listTagsFromContent(text, properties);
+  const held = new Set([...frontmatter, ...inline]);
+  const outdated = new Set([
+    ...takenFromBody,
+    ...listTagsFromContent('', note.frontmatter).frontmatter,
+    ...listTagsFromContent('', { tags: note.frontmatter.tags }).frontmatter,
+  ]);
+  const value = properties[tagsProperty(Object.keys(properties)) ?? 'tags'];
+  const uncounted = typeof value === 'string' && /[\s,]/.test(value.trim());
+  return [
+    ...new Set([
+      ...note.tags.filter((tag) => held.has(tag) || !outdated.has(tag)),
+      ...(uncounted ? [] : frontmatter),
+      ...applied.filter((tag) => held.has(tag)),
+    ]),
+  ];
+}
+
+/**
+ * Notice for the tags the note had only in another letter case; `undefined`
+ * when there are none. The location it names reaches every spelling: the body
+ * alone when the block at the top of `text` can't be edited, since a call that
+ * reaches such a block fails.
+ */
+function spellingNotice(
+  operation: TagOperation,
+  others: TagReconcileResult['otherSpellings'],
+  text: string,
+): string | undefined {
+  if (others.length === 0) return;
+  const location = `\`location: "${'problem' in readFrontmatter(text) ? 'inline' : 'both'}"\``;
+  if (operation === 'add') {
+    const added = others.map(
+      ({ spellings, tag }) => `Added ${inlineCode(tag)} beside ${codeSpellings(spellings)}.`,
+    );
+    return `${added.join(' ')} Obsidian treats such tags as one, but \`obsidian_list_tags\` counts each spelling apart. If one tag was meant, remove the spelling you don't want with \`operation: "remove"\` and ${location}.`;
+  }
+  const missed = others.map(
+    ({ spellings, tag }) =>
+      `No ${inlineCode(tag)} tag was found, but the note has ${codeSpellings(spellings)}.`,
+  );
+  return `${missed.join(' ')} Tags match exactly, so to remove one, send it as it is spelled on the note, with ${location}.`;
 }

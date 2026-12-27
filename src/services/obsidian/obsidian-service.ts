@@ -27,12 +27,39 @@ import {
 import { Agent, type Dispatcher, type RequestInit, Response, fetch as undiciFetch } from 'undici';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
 import {
+  blockContent,
+  blockHolds,
+  editBlock,
+  findBlock,
+  isBlockAsRead,
+} from './block-reference.js';
+import {
+  assertTakesMarkdown,
+  byteTraits,
+  type FileText,
+  isMdPath,
+  notTextError,
+  refusesEdit,
+  refusesRead,
+  type TextTraits,
+  takesMarkdown,
+  textTraits,
+} from './file-text.js';
+import {
+  describeSpellings,
+  editProperty,
+  type PropertyEdit,
+  propertiesIn,
+} from './frontmatter-editor.js';
+import { listTagsFromContent } from './frontmatter-ops.js';
+import {
   assertNoLinkFields,
   assertTreeDepth,
   createJsonLogicEvaluation,
   readsContent,
 } from './jsonlogic-evaluator.js';
 import type { NoteContext } from './jsonlogic-worker.js';
+import { NoteTurns } from './note-turns.js';
 import {
   canonicalContent,
   flattenDocumentMap,
@@ -41,15 +68,23 @@ import {
   inNoteOrder,
   isIntegerKey,
   type PatchFormat,
+  parseJsonContent,
   patchFormatFor,
   type RawDocumentMapV2,
   relativeHeadingLevels,
+  type V2Instruction,
   v1HeadingBody,
   v1PatchHeaders,
   v2Instruction,
   type Within,
 } from './patch-instruction.js';
-import { caseFoldedPattern, PathPolicy } from './path-policy.js';
+import { caseFoldedPattern, normalizeNames, PathPolicy, pathIdentity } from './path-policy.js';
+import {
+  type ChangeableSection,
+  changeSection,
+  type SectionChange,
+  type SectionRefusal,
+} from './section-change.js';
 import {
   atxHeadingMarkers,
   blockKinds,
@@ -380,6 +415,21 @@ function clipMatches(hit: TextSearchHit, cap: number): ClippedTextHit {
 }
 
 /**
+ * The form `pathPrefix` and a hit's filename are compared in: forward slashes
+ * with no empty segment and no leading slash, NFC, lower case, a trailing
+ * slash kept since it limits the prefix to one folder. Two choices keep every
+ * prefix a filename literally starts with a match: NFC runs before the
+ * lower-casing, after which a letter could compose with a mark it stands apart
+ * from, and `ς` reads as `σ`, since lower-casing a capital sigma picks one by
+ * what follows it, which a prefix cuts off. It filters hits the path policy
+ * has already passed, and has no part in a scope check.
+ */
+function prefixForm(path: string): string {
+  const slashed = path.replace(/[/\\]+/g, '/').replace(/^\//, '');
+  return normalizeNames(slashed, 'NFC').toLowerCase().replaceAll('ς', 'σ');
+}
+
+/**
  * Upstream Omnisearch payload. The plugin returns one of these per file; we
  * rename `path` to `filename` on the way out so `PathPolicy.filterReadable`
  * can match the shape, and drop `vault` since this server is single-vault.
@@ -403,6 +453,14 @@ const OMNISEARCH_PROBE_TIMEOUT_MS = 500;
  * diagnostic is not worth another full request timeout.
  */
 const CAPABILITY_PROBE_TIMEOUT_MS = 2_000;
+
+/** Holds one read below the limits every request has: `#request` retries it and times it out otherwise. */
+export interface RequestLimits {
+  /** `false` for a single attempt. */
+  retry?: boolean;
+  /** Ceiling on each attempt, in ms. */
+  timeoutMs?: number;
+}
 
 /** Manifest id of the extension that re-adds `/periodic/` on plugin v5.0.2+. */
 const PERIODIC_EXTENSION_ID = 'local-rest-api-periodic-notes';
@@ -435,7 +493,8 @@ const HEADING_DELIMITER = '::';
 /**
  * Methods safe to retry on transient errors. POST/PATCH are excluded — a
  * successful upstream write with a lost response would double-apply on retry
- * (duplicate `append`, re-run Obsidian command).
+ * (duplicate `append`, re-run Obsidian command). So is MOVE: with no answer, the
+ * first one can still be waiting in Obsidian.
  */
 const RETRY_SAFE_METHODS: ReadonlySet<string> = new Set(['GET', 'PUT', 'DELETE']);
 
@@ -450,7 +509,107 @@ const RETRY_SAFE_METHODS: ReadonlySet<string> = new Set(['GET', 'PUT', 'DELETE']
 const CALL_DEADLINE_MS = 45_000;
 
 /** The recovery hint every `obsidian_timeout` carries inline, for the reason `classifyFetchRejection` gives. */
-const TIMEOUT_HINT = `Obsidian may be busy or not responding. Retry a read as it is; a write may have applied before the timeout, so read the note before repeating one. If it keeps timing out, check that Obsidian responds, or raise OBSIDIAN_REQUEST_TIMEOUT_MS (a value above ${CALL_DEADLINE_MS / 1000} s also extends the ${CALL_DEADLINE_MS / 1000} s budget the requests of one call share).`;
+const TIMEOUT_HINT = `Obsidian may be busy or not responding. Retry a read as it is; a write may have been applied, or may still be once Obsidian answers again, so read the note before repeating one, and again if it is unchanged. If it keeps timing out, check that Obsidian responds, or raise OBSIDIAN_REQUEST_TIMEOUT_MS (a value above ${CALL_DEADLINE_MS / 1000} s also extends the ${CALL_DEADLINE_MS / 1000} s budget the requests of one call share).`;
+
+/** The recovery hint of an `obsidian_timeout` that ended a wait for a note's turn. */
+const TURN_TIMEOUT_HINT =
+  'Repeat the call as it is. If it keeps waiting, an earlier edit of this note is stuck: check that Obsidian responds, and send fewer edits of one note at a time.';
+
+/**
+ * How many times an edit is re-applied to the file as it stands after the
+ * plugin refuses its `PUT` because the file changed since it was read. A note
+ * another program writes more often than that fails `conflict`.
+ */
+const MAX_REAPPLIES = 3;
+
+/**
+ * What a whole-file `PUT` requires of the file before it writes: `create`,
+ * that nothing is there (`If-None-Match: *`); `etag`, that the file is still
+ * the one with this entity tag (`If-Match`, quotes included). Plugins before
+ * 5.5.0 ignore both headers and write.
+ */
+type PutPrecondition = { create: true } | { etag: string };
+
+/** An edit `editNote` finished with: what the attempt it reports did, and to what. */
+export interface AppliedEdit<E> {
+  /**
+   * The file opens with a byte-order mark, and still does after the write. The
+   * edit was not given it and note JSON leaves it out, so a size computed from
+   * either is {@link BYTE_ORDER_MARK_BYTES} short.
+   */
+  byteOrderMark: boolean;
+  /** What the edit function returned for the attempt that was written, or that had nothing to change. */
+  edit: E;
+  /**
+   * The note JSON of the text that was edited. Absent when the edit was applied
+   * to a later read of the file, which leaves that copy's frontmatter and tags
+   * stale: read the note again for them.
+   */
+  note?: NoteJson;
+  /** Byte size of the note that attempt edited. */
+  previousSizeInBytes: number;
+  /** False when the edit changed nothing, so nothing was sent. */
+  written: boolean;
+}
+
+/** A section write that went through. */
+export interface SectionWrite {
+  currentSizeInBytes: number;
+  /** A link to the ID of the block written opens another place in Obsidian (`BlockReference`). False for every other section. */
+  linkedElsewhere: boolean;
+  /** The note's names that differ only in letter case from the property the write created. Empty for every other write. */
+  otherSpellings: string[];
+  previousSizeInBytes: number;
+  /** The section written: the full `Parent::Child` path of a heading sent as a bare leaf name, the new locator after a rename, otherwise the locator as sent. */
+  sectionTarget: string;
+}
+
+/** A file `moveNote` moved. Both paths are in the vault's own spelling. */
+export interface MovedNote {
+  /** Other notes that linked to the file before the move. Links in canvases are not counted. */
+  linkingNoteCount: number;
+  links: MovedLinks;
+  /** Where Obsidian put the file. */
+  path: string;
+  previousPath: string;
+}
+
+/**
+ * What is known about the links to a file after its move: `updated`, as many
+ * notes link to the new path as linked to the old one; `incomplete`, only
+ * `noteCount` of them do; `unknown`, the count failed; `pending`, the file
+ * moved but the request got no successful answer, so Obsidian may still be
+ * asking whether to update them.
+ */
+export type MovedLinks =
+  | { state: 'updated' }
+  | { state: 'incomplete'; noteCount: number }
+  | { state: 'unknown' }
+  | { state: 'pending' };
+
+/** Part of a call's budget a `MOVE` leaves unused, so the call can still find out where the file is when it gets no answer. */
+const MOVE_CHECK_RESERVE_MS = 5_000;
+
+/** How long after a move its linking notes are counted again. Obsidian indexes the rewritten links a moment later. */
+const LINK_RECOUNT_MS = 2_000;
+
+/** First Local REST API version with the `MOVE` method. */
+const MOVE_ADDED_IN = [4, 1, 0] as const;
+
+/** One read of a file an edit is applied to, with the note JSON when it holds the same text. */
+interface EditableText extends FileText {
+  note?: NoteJson;
+}
+
+/** What a write the plugin applies needs of the file it changes, past being text. */
+interface WriteNeeds {
+  /** Fail `note_missing` when there is no file, rather than leave the write to create it. */
+  mustExist?: boolean;
+}
+
+/** A byte-order mark as one character of text, and its size on disk. */
+const BYTE_ORDER_MARK = '\ufeff';
+export const BYTE_ORDER_MARK_BYTES = 3;
 
 /**
  * Codes a TLS stack reports when it refuses the server's certificate. Both
@@ -540,6 +699,15 @@ export class ObsidianService {
   readonly #callDeadlines = new WeakMap<Context, number>();
 
   /**
+   * One writing call at a time per note, across every session this service
+   * serves (`withTurn`). A wait counts against the call's budget.
+   */
+  readonly #turns = new NoteTurns({
+    expired: () => this.#turnTimeoutError(),
+    remainingMs: (ctx) => this.#callRemainingMs(ctx),
+  });
+
+  /**
    * @param config - Validated server config (api key, base URL, TLS, timeouts).
    * @param fetchImpl - Optional fetch override for tests. Defaults to undici's
    *   `fetch`, which honors the constructed TLS dispatcher in production.
@@ -579,7 +747,8 @@ export class ObsidianService {
 
   /**
    * Close the undici dispatcher, releasing its keep-alive sockets to the Local
-   * REST API and Omnisearch, after rejecting the note-body reads still queued.
+   * REST API and Omnisearch, after rejecting the note-body reads still queued
+   * and the writing calls still waiting for a note's turn.
    * Wired through `createApp({ teardown })`; waits for in-flight requests to
    * settle rather than aborting them.
    *
@@ -589,6 +758,7 @@ export class ObsidianService {
    */
   async close(): Promise<void> {
     this.#bodyReads.dispose();
+    this.#turns.dispose();
     this.#walks.clear();
     this.#walkChars = 0;
     const dispatcher: Partial<Pick<Dispatcher, 'close'>> = this.#dispatcher;
@@ -653,7 +823,46 @@ export class ObsidianService {
       const pinned = this.pinTarget(target, note.path);
       this.#policy.assertReadable(pinned.path, pinned.resolvedFrom);
     }
+    return withOwnMetadata(note);
+  }
+
+  /**
+   * `getNoteJson` for a caller that returns the note's text, or anything read
+   * out of it. Fails `not_text` for a file that isn't text, after one download:
+   * a file outside `.md` is read as bytes first, since its JSON is over twice
+   * the size. An `active` or `periodic` target is judged by the JSON that
+   * resolves it.
+   */
+  async getTextNote(ctx: Context, target: NoteTarget): Promise<NoteJson> {
+    if (target.type === 'path') {
+      await this.#assertShowsText(ctx, target);
+      return await this.getNoteJson(ctx, target);
+    }
+    const note = await this.getNoteJson(ctx, target);
+    const traits = textTraits(note.content);
+    if (refusesRead(note.path, traits)) throw notTextError(note.path, traits, 'read');
     return note;
+  }
+
+  /**
+   * A file's text straight from disk, `not_text` when it isn't text. Bytes that
+   * don't decode come back as U+FFFD. The one read that answers for a file
+   * Obsidian does not index.
+   */
+  async getTextContent(ctx: Context, target: NoteTarget): Promise<string> {
+    if (target.type !== 'path') return (await this.getTextNote(ctx, target)).content;
+    this.#policy.assertReadable(target.path, target.resolvedFrom);
+    const { bytes, traits } = await this.#readBytes(ctx, target);
+    if (refusesRead(target.path, traits)) throw notTextError(target.path, traits, 'read');
+    return decodeText(bytes);
+  }
+
+  /** Gate a path for reading, and fail `not_text` when its bytes aren't text. A `.md` file is not asked about. */
+  async #assertShowsText(ctx: Context, target: PathTarget): Promise<void> {
+    this.#policy.assertReadable(target.path, target.resolvedFrom);
+    if (isMdPath(target.path)) return;
+    const { traits } = await this.#readBytes(ctx, target);
+    if (refusesRead(target.path, traits)) throw notTextError(target.path, traits, 'read');
   }
 
   /**
@@ -671,33 +880,20 @@ export class ObsidianService {
    * Pin `target` and gate write scope before any pre-read. A path target is
    * gated with zero upstream calls; an `active` or `periodic` target resolves
    * once (read-gated) and is write-gated under its `resolvedFrom` label so a
-   * denial never leaks the resolved path.
+   * denial never leaks the resolved path. When that one read already shows a
+   * file no edit can take, the target carries it as `binary`.
    */
   async resolveWritableTarget(ctx: Context, target: NoteTarget): Promise<PathTarget> {
-    const resolved = await this.resolveTarget(ctx, target);
-    this.#policy.assertWritable(resolved.path, resolved.resolvedFrom);
-    return resolved;
-  }
-
-  /**
-   * Read `target` as `NoteJson` and gate write scope in one upstream read.
-   * A path target checks write scope before any request; an `active` or
-   * `periodic` target fetches once, pins to the resolved path, and checks
-   * write scope under its `resolvedFrom` label.
-   */
-  async getWritableNoteJson(
-    ctx: Context,
-    target: NoteTarget,
-  ): Promise<{ note: NoteJson; pinned: PathTarget }> {
     if (target.type === 'path') {
       this.#policy.assertWritable(target.path, target.resolvedFrom);
-      const note = await this.getNoteJson(ctx, target);
-      return { note, pinned: target };
+      return target;
     }
     const note = await this.getNoteJson(ctx, target);
     const pinned = this.pinTarget(target, note.path);
     this.#policy.assertWritable(pinned.path, pinned.resolvedFrom);
-    return { note, pinned };
+    // Only the NUL is sure here: a U+FFFD in the text may have been written there.
+    const { nul } = textTraits(note.content);
+    return refusesEdit(note.path, { nul, validUtf8: true }) ? { ...pinned, binary: true } : pinned;
   }
 
   /**
@@ -718,42 +914,479 @@ export class ObsidianService {
    * target's label) and the map read from the resolved `/vault/` path, which
    * the plugin's `/active/` and `/periodic/…` routes delegate to anyway, so the
    * map describes the note the resolution returned even if the target moves.
+   * Fails `not_text` for a file that isn't text, before the plugin parses it.
    */
   async getDocumentMap(ctx: Context, target: NoteTarget): Promise<DocumentMap> {
     if (target.type !== 'path') {
-      return this.#rawGetDocumentMap(ctx, await this.resolveTarget(ctx, target));
+      const { path } = await this.getTextNote(ctx, target);
+      return this.#rawGetDocumentMap(ctx, this.pinTarget(target, path));
     }
-    this.#policy.assertReadable(target.path, target.resolvedFrom);
+    await this.#assertShowsText(ctx, target);
     return this.#rawGetDocumentMap(ctx, target);
   }
 
+  // ── Writes ───────────────────────────────────────────────────────────────
+
+  /**
+   * Run `work` as the only writing call on the notes at `paths`, after the ones
+   * ahead of it. A tool wraps everything from the read its write is based on to
+   * its last read, size checks included; pin an `active` or `periodic` target
+   * first (`resolveWritableTarget`), so the turn has a path. Pass every path the
+   * call writes at once.
+   *
+   * The write methods below take the turn themselves, and run in the one `ctx`
+   * already holds when a tool took it. Waiting spends the call's budget: a call
+   * whose budget ends first fails `obsidian_timeout` with nothing sent, and a
+   * cancelled one rejects at once.
+   */
+  withTurn<T>(ctx: Context, paths: readonly string[], work: () => Promise<T>): Promise<T> {
+    return this.#turns.run(ctx, paths, work);
+  }
+
+  /**
+   * Change a note's text: take its turn, read it, apply `edit`, and `PUT` the
+   * result, which the plugin (5.5.0 and later) accepts only while the file is
+   * still the one that was read. When it is not, the file is read again and
+   * `edit` applied to that text, up to {@link MAX_REAPPLIES} times, then the
+   * call fails `conflict`.
+   *
+   * `edit` is pure: it may run several times, and the call reports the attempt
+   * that was written. Its `content` equal to the text it was given means there
+   * is nothing to write, and nothing is sent. What it throws ends the call with
+   * nothing written by that attempt.
+   */
+  async editNote<E extends { content: string }>(
+    ctx: Context,
+    target: PathTarget,
+    edit: (text: string) => E,
+  ): Promise<AppliedEdit<E>> {
+    this.#policy.assertWritable(target.path, target.resolvedFrom);
+    return await this.withTurn(ctx, [target.path], async () =>
+      this.#writeEdit(ctx, target, await this.#readForEdit(ctx, target), edit),
+    );
+  }
+
+  /**
+   * `editNote` from its first read on, for a caller that holds the turn and has
+   * made that read. A byte-order mark goes back in front of what is written: a
+   * text body gets it twice, since the plugin's body parser drops the first.
+   * Pass `unindexed` for a file Obsidian's index leaves out.
+   */
+  async #writeEdit<E extends { content: string }>(
+    ctx: Context,
+    target: PathTarget,
+    first: EditableText,
+    edit: (text: string) => E,
+    opts: { unindexed?: boolean } = {},
+  ): Promise<AppliedEdit<E>> {
+    const unindexed = opts.unindexed === true;
+    let read = first;
+    for (let reapplies = 0; ; reapplies++) {
+      const applied = edit(read.text);
+      const result = {
+        byteOrderMark: read.byteOrderMark,
+        edit: applied,
+        ...(read.note ? { note: read.note } : {}),
+        previousSizeInBytes: read.sizeInBytes,
+      };
+      if (applied.content === read.text) return { ...result, written: false };
+      const mark = read.byteOrderMark ? BYTE_ORDER_MARK.repeat(unindexed ? 1 : 2) : '';
+      const written = await this.#putNote(ctx, target, mark + applied.content, {
+        unindexed,
+        ...(read.etag !== undefined ? { precondition: { etag: read.etag } } : {}),
+      });
+      if (written) return { ...result, written: true };
+      if (reapplies === MAX_REAPPLIES) throw this.#editConflict(target.path);
+      read = await this.#rereadForEdit(ctx, target);
+    }
+  }
+
+  /**
+   * Run a write the plugin applies to the file as it stands (an append, a
+   * section write) in the note's turn, after `#readForWrite` and before a read of
+   * the size it left. `write` is given that first read, `null` when there was no
+   * file. With `mustExist`, no file fails `note_missing` before anything is
+   * written.
+   */
+  async measureWrite<T>(
+    ctx: Context,
+    target: PathTarget,
+    write: (before: FileText) => Promise<T>,
+    needs: WriteNeeds & { mustExist: true },
+  ): Promise<{ currentSizeInBytes: number; previousSizeInBytes: number; result: T }>;
+  async measureWrite<T>(
+    ctx: Context,
+    target: PathTarget,
+    write: (before: FileText | null) => Promise<T>,
+  ): Promise<{ currentSizeInBytes: number; previousSizeInBytes: number | null; result: T }>;
+  async measureWrite<T>(
+    ctx: Context,
+    target: PathTarget,
+    write: (before: FileText) => Promise<T>,
+    needs?: WriteNeeds,
+  ): Promise<{ currentSizeInBytes: number; previousSizeInBytes: number | null; result: T }> {
+    this.#policy.assertWritable(target.path, target.resolvedFrom);
+    return await this.withTurn(ctx, [target.path], async () => {
+      const before = await this.#readForWrite(ctx, target, needs);
+      const result = await write(before as FileText);
+      return {
+        result,
+        previousSizeInBytes: before?.sizeInBytes ?? null,
+        currentSizeInBytes: await this.getSize(ctx, target),
+      };
+    });
+  }
+
+  /*
+   * The first read inside a turn: `#readForWrite` ahead of a write the plugin
+   * applies, `#readForEdit` ahead of an edit this server writes back. Both read
+   * the file's bytes where its text can't settle whether an edit may touch it,
+   * and refuse it (`not_text`) before anything is written. So does the read
+   * after a refused `PUT` (`#rereadForEdit`).
+   */
+
+  /**
+   * The file a write the plugin applies is about to change, read from disk, or
+   * `null` when there is none. The plugin decodes the file as UTF-8 and writes
+   * all of it back, `.md` or not, so this comes before any such write, in the
+   * turn the write runs in. Throws `not_text` for a file that would not survive
+   * it.
+   *
+   * Read from disk, so on a case-insensitive filesystem it finds the file under
+   * any spelling of its name.
+   */
+  async #readForWrite(
+    ctx: Context,
+    target: PathTarget,
+    needs: WriteNeeds = {},
+  ): Promise<FileText | null> {
+    try {
+      return await this.#readEditable(ctx, target);
+    } catch (err) {
+      if (needs.mustExist || !isNoteMissing(err)) throw err;
+      return null;
+    }
+  }
+
+  /**
+   * The text `editNote` starts from. The note JSON is read either way: it alone
+   * answers by exact path, letter case included. For `.md` it comes first and
+   * is all there is to read, unless its text holds a U+FFFD, which only the
+   * bytes can tell from a byte that did not decode. For any other file the bytes
+   * come first, so a large binary file is never asked for as JSON.
+   */
+  async #readForEdit(ctx: Context, target: PathTarget): Promise<EditableText> {
+    if (!isMdPath(target.path)) {
+      const file = await this.#readEditable(ctx, target);
+      return withSameNote(file, await this.getNoteJson(ctx, target));
+    }
+    const note = await this.getNoteJson(ctx, target);
+    if (!textTraits(note.content).validUtf8) {
+      return withSameNote(await this.#readEditable(ctx, target), note);
+    }
+    return {
+      byteOrderMark: false,
+      note,
+      text: note.content,
+      sizeInBytes: Buffer.byteLength(note.content, 'utf8'),
+      ...(note.version !== undefined ? { etag: `"${note.version}"` } : {}),
+    };
+  }
+
+  /**
+   * The file as it stands on disk after a refused `PUT`, with the entity tag of
+   * those bytes. Not the note JSON: it serves Obsidian's cached text, which lags
+   * a write from outside, and its `version` hashes that text, while `If-Match`
+   * is checked against the bytes, so on a file with a byte-order mark it never
+   * matches. An answer without a tag fails `conflict`, since a `PUT` without one
+   * would overwrite whatever changed the file.
+   */
+  async #rereadForEdit(ctx: Context, target: PathTarget): Promise<EditableText> {
+    const file = await this.#readEditable(ctx, target);
+    if (file.etag === undefined) throw this.#editConflict(target.path);
+    return file;
+  }
+
+  /** The file on disk as text an edit can write back; `not_text` when it can't. */
+  async #readEditable(ctx: Context, target: PathTarget): Promise<FileText> {
+    if (target.binary) {
+      throw notTextError(target.path, { nul: true, validUtf8: true }, 'edit');
+    }
+    const { bytes, etag, traits } = await this.#readBytes(ctx, target);
+    if (refusesEdit(target.path, traits)) throw notTextError(target.path, traits, 'edit');
+    return {
+      byteOrderMark: traits.byteOrderMark && !isMdPath(target.path),
+      sizeInBytes: bytes.byteLength,
+      text: decodeText(bytes),
+      ...(etag?.startsWith('"') ? { etag } : {}),
+    };
+  }
+
+  /** The file's bytes as they are on disk, what they say about it, and their entity tag as sent. */
+  async #readBytes(
+    ctx: Context,
+    target: PathTarget,
+  ): Promise<{
+    bytes: Uint8Array;
+    etag: string | null;
+    traits: TextTraits & { byteOrderMark: boolean };
+  }> {
+    const res = await this.#request(ctx, this.#targetToPath(target), {
+      method: 'GET',
+      headers: { Accept: 'text/markdown' },
+      noteRead: true,
+    });
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return { bytes, etag: res.headers.get('etag'), traits: byteTraits(bytes) };
+  }
+
+  /**
+   * One whole-file `PUT`, retries included. `false` when the plugin refused it
+   * because `precondition` does not hold, with nothing written.
+   *
+   * A refusal of a retry is ambiguous: an earlier attempt that got no answer may
+   * have written the file, which then fails the precondition it was built on.
+   * The file decides. Holding exactly this content, the write is done; holding
+   * anything else, it fails `conflict` saying the write may have applied, and is
+   * never sent again, since repeating an edit that did apply doubles it.
+   *
+   * `unindexed` is for a file on disk that Obsidian's index leaves out. A text
+   * body goes through the index, so 5.4.0 and later refuse one there; a binary
+   * body goes to the disk on every version, and holds the content byte for byte.
+   */
+  async #putNote(
+    ctx: Context,
+    target: PathTarget,
+    content: string,
+    opts: { precondition?: PutPrecondition; unindexed?: boolean } = {},
+  ): Promise<boolean> {
+    const { precondition } = opts;
+    let attempts = 0;
+    const res = await this.#request(ctx, this.#targetToPath(target), {
+      method: 'PUT',
+      headers: {
+        'Content-Type': opts.unindexed ? 'application/octet-stream' : 'text/markdown',
+        ...(precondition === undefined
+          ? {}
+          : 'create' in precondition
+            ? { 'If-None-Match': '*' }
+            : { 'If-Match': precondition.etag }),
+      },
+      body: content,
+      onAttempt: () => {
+        attempts++;
+      },
+      ...(precondition ? { preconditionOk: true } : {}),
+    });
+    if (res.status !== 412) return true;
+    if (attempts === 1) return false;
+    if (await this.#holds(ctx, target, storedText(content))) return true;
+    throw conflict(
+      `An earlier attempt at this write of ${target.path} failed without saying whether it applied, and the file now holds something else. The edit may already have been applied.`,
+      { path: target.path, reason: 'conflict' },
+    );
+  }
+
+  /**
+   * True when the file at `target` holds exactly `text`, a leading byte-order
+   * mark on either left out of it; a file that is gone holds nothing.
+   */
+  async #holds(ctx: Context, target: PathTarget, text: string): Promise<boolean> {
+    try {
+      const { bytes } = await this.#readBytes(ctx, target);
+      return decodeText(bytes) === (text.startsWith(BYTE_ORDER_MARK) ? text.slice(1) : text);
+    } catch (err) {
+      if (isNoteMissing(err)) return false;
+      throw err;
+    }
+  }
+
+  /** The failure of an edit the file kept changing under. Nothing of it was written. */
+  #editConflict(path: string): McpError {
+    return conflict(
+      `Another program kept changing ${path} while this edit was being applied, so nothing was written.`,
+      { path, reason: 'conflict' },
+    );
+  }
+
+  /**
+   * Write a whole note, creating it when it is absent. With `create`, the write
+   * is refused with `file_exists` when a file turned up at the path since the
+   * caller looked; plugins before 5.5.0 cannot check, and overwrite it. Pass
+   * `unindexed` to overwrite a file on disk that Obsidian's index leaves out.
+   * Fails `reserved_name` for a new file the plugin cannot create.
+   */
   async writeNote(
     ctx: Context,
     target: NoteTarget,
     content: string,
     contentType: 'markdown' | 'json' = 'markdown',
+    opts?: { create?: boolean; unindexed?: boolean },
   ): Promise<void> {
     const safe = await this.#gateAsWrite(ctx, target);
-    const url = this.#targetToPath(safe);
-    await this.#request(ctx, url, {
-      method: 'PUT',
-      headers: { 'Content-Type': contentType === 'json' ? 'application/json' : 'text/markdown' },
-      body: content,
+    const text = contentType === 'json' ? textOfJson(content, safe.path) : content;
+    await this.withTurn(ctx, [safe.path], async () => {
+      const written = await namingReservedName(safe.path, this.#policy, () =>
+        this.#putNote(ctx, safe, text, {
+          unindexed: opts?.unindexed === true,
+          ...(opts?.create ? { precondition: { create: true } } : {}),
+        }),
+      );
+      if (!written) {
+        throw conflict(`Note '${safe.path}' already exists.`, {
+          path: safe.path,
+          reason: 'file_exists',
+        });
+      }
     });
   }
 
+  /**
+   * Append to the end of a note, creating it when it is absent. The content
+   * goes on a line of its own: a file that does not end in a line break gets one.
+   *
+   * The plugin appends to the file its index holds. Where the index holds none,
+   * 5.0.0 and earlier replace the one on disk with the content alone, and every
+   * version drops a byte-order mark. So a caller that has read the file passes
+   * it as `before`, with `unindexed` when Obsidian's index leaves it out, and in
+   * those two cases the whole file is written back with the content added.
+   * Fails `reserved_name` for a new file the plugin cannot create.
+   */
   async appendToNote(
     ctx: Context,
     target: NoteTarget,
     content: string,
     contentType: 'markdown' | 'json' = 'markdown',
+    opts?: { before: FileText | null; unindexed: boolean },
   ): Promise<void> {
     const safe = await this.#gateAsWrite(ctx, target);
-    const url = this.#targetToPath(safe);
-    await this.#request(ctx, url, {
-      method: 'POST',
-      headers: { 'Content-Type': contentType === 'json' ? 'application/json' : 'text/markdown' },
-      body: content,
+    const text = contentType === 'json' ? textOfJson(content, safe.path) : content;
+    await this.withTurn(ctx, [safe.path], async () => {
+      if (opts?.before && (opts.unindexed || opts.before.byteOrderMark)) {
+        const added = storedText(text);
+        const append = (held: string) => ({
+          content: `${held}${held.endsWith('\n') ? '' : '\n'}${added}`,
+        });
+        await this.#writeEdit(ctx, safe, opts.before, append, { unindexed: opts.unindexed });
+        return;
+      }
+      await namingReservedName(safe.path, this.#policy, () =>
+        this.#request(ctx, this.#targetToPath(safe), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/markdown' },
+          body: text,
+        }),
+      );
+    });
+  }
+
+  /**
+   * Write one section of a note that exists, and report the note's size on
+   * either side. The plugin applies a heading or block write (`patchNote`). A
+   * property is changed here (`editProperty`) and the note written back, since
+   * the plugin rewrites the whole YAML block for one, so that write can also
+   * fail `conflict`.
+   */
+  async writeSection(
+    ctx: Context,
+    target: PathTarget,
+    content: string,
+    instruction: PatchInstruction,
+  ): Promise<SectionWrite> {
+    if (instruction.targetType === 'frontmatter') {
+      return await this.#writeProperty(ctx, target, content, instruction);
+    }
+    const { result, ...sizes } = await this.measureWrite(
+      ctx,
+      target,
+      () => this.#patchPinned(ctx, target, content, instruction),
+      { mustExist: true },
+    );
+    return { ...result, otherSpellings: [], ...sizes };
+  }
+
+  /** `writeSection` on a property. */
+  async #writeProperty(
+    ctx: Context,
+    target: PathTarget,
+    content: string,
+    instruction: PatchInstruction,
+  ): Promise<SectionWrite> {
+    const { operation, target: key } = instruction;
+    const create = instruction.createTargetIfMissing === true;
+    const value =
+      instruction.contentType === 'json' ? parseJsonContent(content, target.path) : content;
+    const { edit, previousSizeInBytes, currentSizeInBytes } = await this.measureEdit(
+      ctx,
+      target,
+      (text) => {
+        if (create) assertTakesMarkdown(target.path, text);
+        const op = operation === 'replace' ? 'set' : operation;
+        const edited = editProperty(text, key, { op, value, create });
+        if (edited.ok) return edited;
+        throw propertyError(target.path, instruction, edited);
+      },
+    );
+    const { otherSpellings } = edit;
+    return {
+      sectionTarget: key,
+      otherSpellings,
+      linkedElsewhere: false,
+      previousSizeInBytes,
+      currentSizeInBytes,
+    };
+  }
+
+  /**
+   * Rename or delete a heading or a block of a note that exists. Every plugin
+   * version gets the same edit of the note's text (`changeSection`), written
+   * back, so this can also fail `conflict`. `joined` and `cutsComment` are what
+   * a delete did to the text around the section (`ChangedSection`).
+   */
+  async changeSection(
+    ctx: Context,
+    target: PathTarget,
+    section: ChangeableSection,
+    change: SectionChange,
+  ): Promise<SectionWrite & { cutsComment: boolean; joined: boolean }> {
+    const { edit, previousSizeInBytes, currentSizeInBytes } = await this.measureEdit(
+      ctx,
+      target,
+      (text) => {
+        const changed = changeSection(text, section, change);
+        if (changed.ok) return changed;
+        throw sectionRefused(target.path, section, change, changed);
+      },
+    );
+    const { cutsComment, joined, target: sectionTarget } = edit;
+    return {
+      sectionTarget,
+      otherSpellings: [],
+      linkedElsewhere: false,
+      cutsComment,
+      joined,
+      previousSizeInBytes,
+      currentSizeInBytes,
+    };
+  }
+
+  /**
+   * `editNote` and the note's size after it, in one turn, so both sizes are this
+   * edit's own. Nothing is asked about the size of a note left as it was.
+   */
+  async measureEdit<E extends { content: string }>(
+    ctx: Context,
+    target: PathTarget,
+    edit: (text: string) => E,
+  ): Promise<AppliedEdit<E> & { currentSizeInBytes: number }> {
+    return await this.withTurn(ctx, [target.path], async () => {
+      const applied = await this.editNote(ctx, target, edit);
+      return {
+        ...applied,
+        currentSizeInBytes: applied.written
+          ? await this.getSize(ctx, target)
+          : applied.previousSizeInBytes,
+      };
     });
   }
 
@@ -765,6 +1398,9 @@ export class ObsidianService {
    * applied to — identical to `instruction.target` unless a bare heading leaf
    * was expanded to its full `Parent::Child` path (see `#resolveHeadingTarget`),
    * which callers echo back so an agent can see where the write landed.
+   *
+   * A property is written to the note's text (`#writeProperty`), and so is a
+   * block the plugin would edit wrongly (`#patchBlock`).
    *
    * A heading write placed by a heading the note has is checked against the
    * note's link definitions first (`#refuseDroppedDefinition`). Every step
@@ -778,6 +1414,26 @@ export class ObsidianService {
     instruction: PatchInstruction,
   ): Promise<string> {
     const safe = await this.#gateAsWrite(ctx, target);
+    if (instruction.targetType === 'frontmatter') {
+      return (await this.#writeProperty(ctx, safe, content, instruction)).sectionTarget;
+    }
+    const { sectionTarget } = await this.withTurn(ctx, [safe.path], () =>
+      this.#patchPinned(ctx, safe, content, instruction),
+    );
+    return sectionTarget;
+  }
+
+  /** A heading or block write on a gated target whose turn is held. */
+  async #patchPinned(
+    ctx: Context,
+    safe: PathTarget,
+    content: string,
+    instruction: PatchInstruction,
+  ): Promise<Pick<SectionWrite, 'linkedElsewhere' | 'sectionTarget'>> {
+    if (instruction.targetType === 'block' && instruction.contentType !== 'json') {
+      const linkedElsewhere = await this.#patchBlock(ctx, safe, content, instruction);
+      return { sectionTarget: instruction.target, linkedElsewhere };
+    }
     const url = this.#targetToPath(safe);
     const format = await this.#wireFormat(ctx, safe, instruction);
     const {
@@ -805,7 +1461,7 @@ export class ObsidianService {
             ? content
             : v1HeadingBody(resolved, content, note),
       });
-      return resolvedTarget;
+      return { sectionTarget: resolvedTarget, linkedElsewhere: false };
     }
     const continuation = await this.#listContinuation(resolved, content, readNote);
     if (anchored) {
@@ -819,18 +1475,300 @@ export class ObsidianService {
           undefined,
           wireTarget,
         );
-    await this.#request(ctx, url, {
+    await this.#sendInstruction(ctx, safe, body);
+    return { sectionTarget: resolvedTarget, linkedElsewhere: false };
+  }
+
+  async #sendInstruction(ctx: Context, target: PathTarget, body: V2Instruction): Promise<void> {
+    await this.#request(ctx, this.#targetToPath(target), {
       method: 'PATCH',
       headers: { 'Content-Type': PATCH_INSTRUCTION_CT, [MARKDOWN_PATCH_VERSION_HEADER]: '2' },
       body: JSON.stringify(body),
     });
-    return resolvedTarget;
+  }
+
+  /**
+   * Write Markdown to a block by its ID, in the turn the caller holds. The
+   * plugin applies it wherever it takes the same text for the block that a read
+   * returns (`BlockReference.plugin`). Elsewhere, on a nested list item above
+   * all, where it would replace the items around it too, and for an ID the note
+   * has twice, the edit is made to the note's text and written back. A
+   * `replace` with exactly what a read returned changes nothing, and sends
+   * nothing. Returns the block's `linkedElsewhere`.
+   */
+  async #patchBlock(
+    ctx: Context,
+    target: PathTarget,
+    content: string,
+    instruction: PatchInstruction,
+  ): Promise<boolean> {
+    const { operation, target: id } = instruction;
+    const url = this.#targetToPath(target);
+    const format = await this.#markdownPatchFormat(ctx);
+    const first = await this.#readForEdit(ctx, target);
+    const block = findBlock(first.text, id);
+    const found = block?.named ? block : undefined;
+    if (!found && !instruction.createTargetIfMissing) throw sectionTargetMissing(url);
+    const linkedElsewhere = found?.linkedElsewhere ?? false;
+    if (found && (found.repeated || !found.plugin.includes(format))) {
+      await this.#writeEdit(ctx, target, first, (text) => {
+        const current = findBlock(text, id);
+        if (!current?.named) throw sectionTargetMissing(url);
+        if (operation === 'replace' && isBlockAsRead(text, current, content)) {
+          return { content: text };
+        }
+        const refused = operation !== 'replace' && !instruction.applyIfContentPreexists;
+        if (refused && blockHolds(text, current, content)) throw contentPreexists(url);
+        const added = blockContent(current, id, operation, content);
+        return { content: editBlock(text, current, operation, added) };
+      });
+      return linkedElsewhere;
+    }
+    if (found && operation === 'replace' && isBlockAsRead(first.text, found, content)) {
+      return linkedElsewhere;
+    }
+    const body = found ? blockContent(found, id, operation, content) : content;
+    if (format === '2') {
+      await this.#sendInstruction(ctx, target, v2Instruction(instruction, body));
+      return linkedElsewhere;
+    }
+    await this.#request(ctx, url, { method: 'PATCH', headers: v1PatchHeaders(instruction), body });
+    return linkedElsewhere;
   }
 
   async deleteNote(ctx: Context, target: NoteTarget): Promise<void> {
     const safe = await this.#gateAsWrite(ctx, target);
-    const url = this.#targetToPath(safe);
-    await this.#request(ctx, url, { method: 'DELETE' });
+    await this.withTurn(ctx, [safe.path], () =>
+      this.#request(ctx, this.#targetToPath(safe), { method: 'DELETE' }),
+    );
+  }
+
+  /**
+   * Move or rename one file, holding the turn of both paths. `destination` is
+   * the file's full vault path: a folder there would name a file. Obsidian does
+   * the rename, so with *Automatically update internal links* on it also
+   * rewrites the links to the file, in any note of the vault. Offer this only
+   * where every path may be written.
+   *
+   * One `MOVE`, never retried, and never with `Allow-Overwrite`: the plugin
+   * deletes the destination before it renames, which on a case-insensitive disk
+   * can be the file being moved.
+   *
+   * With that setting off, Obsidian renames the file and then asks in a dialog
+   * whether to update the links. The request stays open until someone answers,
+   * and every later move waits behind it. So a `MOVE` that gets no answer, or a
+   * `5xx`, is settled by where the file is: at the destination the move is done,
+   * with its links `pending`; anywhere else the call fails, saying what is known.
+   */
+  async moveNote(ctx: Context, source: PathTarget, destination: string): Promise<MovedNote> {
+    this.#policy.assertWritable(source.path, source.resolvedFrom);
+    this.#policy.assertWritable(destination);
+    const from = vaultPath(source.path);
+    const to = asObsidianNames(vaultPath(destination));
+    return await this.withTurn(ctx, [from, to], async () => {
+      this.#moveTimeoutMs(ctx, from); // The wait for the turn may have used up the time a move needs.
+      let linkingNoteCount: number;
+      try {
+        await this.#assertMovable(ctx, from);
+        linkingNoteCount = await this.#countLinkingNotes(ctx, from);
+      } catch (err) {
+        throw ctx.signal.aborted ? err : unsentMove(err, from);
+      }
+      const moved = { previousPath: from, linkingNoteCount };
+
+      let res: UndiciResponse;
+      try {
+        res = await this.#request(ctx, `/vault/${encodeVaultPath(from)}`, {
+          method: 'MOVE',
+          destination: to,
+          timeoutMs: this.#moveTimeoutMs(ctx, from),
+        });
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
+        if (err instanceof McpError && err.data?.reason === 'file_exists') {
+          throw await this.#destinationTaken(ctx, from, to, err);
+        }
+        if (!mayHaveMoved(err)) throw err;
+        await this.#assertMoved(ctx, from, to, err);
+        return { ...moved, path: to, links: { state: 'pending' } };
+      }
+
+      const path = decodeURIComponent(res.headers.get('content-location') ?? encodeVaultPath(to));
+      return { ...moved, path, links: await this.#linksAfterMove(ctx, path, linkingNoteCount) };
+    });
+  }
+
+  /** How long a `MOVE` sent now may take. Throws `obsidian_timeout` when the call has no time left for one. */
+  #moveTimeoutMs(ctx: Context, from: string): number {
+    const remainingMs = this.#callRemainingMs(ctx) - MOVE_CHECK_RESERVE_MS;
+    if (remainingMs > 0) return remainingMs;
+    throw timeout(
+      `Too little of this call's ${this.callBudgetMs / 1000} s budget was left to move '${from}', so the move was not sent and the file is unchanged.`,
+      {
+        reason: 'obsidian_timeout',
+        recovery: {
+          hint: 'Repeat the call as it is. If it keeps running out of time, check that Obsidian responds.',
+        },
+      },
+      { literals: [from] },
+    );
+  }
+
+  /** Throws unless Obsidian lists a file at exactly `path`: the one lookup a `MOVE` makes of its source. */
+  async #assertMovable(ctx: Context, path: string): Promise<void> {
+    const listed = await this.#listedAs(ctx, path);
+    if (listed === 'folder') {
+      throw validationError(`'${path}' is a folder, not a file.`, {
+        path,
+        reason: 'path_is_directory',
+      });
+    }
+    if (listed === undefined) {
+      throw notFound(
+        `Obsidian lists no file at exactly '${path}'. Letter case counts, and names that start with a dot are left out.`,
+        { path, reason: 'note_missing' },
+      );
+    }
+  }
+
+  /**
+   * What Obsidian lists at exactly `path`, read from the listing of its folder.
+   * A `HEAD` of the file itself makes the plugin load the whole file, which for
+   * a large attachment outlasts {@link MOVE_CHECK_RESERVE_MS}, and by its raw
+   * route also answers for another spelling of the name.
+   */
+  async #listedAs(ctx: Context, path: string): Promise<'file' | 'folder' | undefined> {
+    const { folder, name } = splitPath(path);
+    let files: string[];
+    try {
+      ({ files } = await this.listFiles(ctx, folder));
+    } catch (err) {
+      const reason = err instanceof McpError ? err.data?.reason : undefined;
+      if (reason === 'directory_missing' || reason === 'path_is_file') return;
+      throw err;
+    }
+    if (files.includes(name)) return 'file';
+    return files.includes(`${name}/`) ? 'folder' : undefined;
+  }
+
+  /**
+   * How many other notes link to the file at `path`, from one search over the
+   * notes' resolved links. The file itself is never read, so its type and size
+   * don't matter.
+   */
+  async #countLinkingNotes(ctx: Context, path: string): Promise<number> {
+    const hits = await this.searchJsonLogic(ctx, { in: [path, { var: 'links' }] });
+    return hits.filter((hit) => hit.filename !== path).length;
+  }
+
+  /**
+   * Count the notes linking to a file just moved to `path` until there are
+   * `expected`, for up to {@link LINK_RECOUNT_MS}. A count is short only when it
+   * began that long after the move, since a search over a large vault can take
+   * longer than that and still have read the first notes too early. The move is
+   * done, so a count that fails is an answer here and never an error.
+   */
+  async #linksAfterMove(ctx: Context, path: string, expected: number): Promise<MovedLinks> {
+    if (expected === 0) return { state: 'updated' };
+    const deadline = Date.now() + LINK_RECOUNT_MS;
+    for (let waitMs = 50; ; waitMs *= 2) {
+      const last = Date.now() >= deadline;
+      let noteCount: number;
+      try {
+        noteCount = await this.#countLinkingNotes(ctx, path);
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
+        return { state: 'unknown' };
+      }
+      if (noteCount >= expected) return { state: 'updated' };
+      if (last) return { state: 'incomplete', noteCount };
+      await sleep(Math.min(waitMs, Math.max(0, deadline - Date.now())), ctx.signal);
+    }
+  }
+
+  /**
+   * The error for a destination the plugin refused as taken: `file_exists` when
+   * Obsidian lists something under exactly that name, or no file answers to it,
+   * which leaves a folder, since one without files is in no listing. Otherwise
+   * `case_variant_exists`. When the file in the way is the one being moved,
+   * `existingPath` names it and the hint gives the rename in two steps. The
+   * refusal stands as `file_exists` when looking into it fails.
+   */
+  async #destinationTaken(
+    ctx: Context,
+    from: string,
+    to: string,
+    cause: McpError,
+  ): Promise<McpError> {
+    const isItself = pathIdentity(from) === pathIdentity(to);
+    try {
+      if ((await this.#listedAs(ctx, to)) !== undefined) return cause;
+      if (!isItself && (await this.tryGetSize(ctx, { type: 'path', path: to })) === null) {
+        return cause;
+      }
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      return cause;
+    }
+    const data = { path: to, reason: 'case_variant_exists' };
+    const { folder, name } = splitPath(from);
+    if (!isItself || folder !== splitPath(to).folder) {
+      return conflict(
+        `'${to}' collides with a file already on disk: one whose name differs only in letter case, or one Obsidian does not list.`,
+        data,
+        { cause },
+      );
+    }
+    const temporary = `${folder && `${folder}/`}tmp-${name}`;
+    return conflict(
+      `'${from}' and '${to}' name the same file on this vault's filesystem, so it cannot be renamed from one to the other directly.`,
+      {
+        ...data,
+        existingPath: from,
+        recovery: {
+          hint: `Rename it in two moves: '${from}' to a temporary name such as '${temporary}', then that to '${to}'.`,
+        },
+      },
+      { cause, literals: [from, temporary, to] },
+    );
+  }
+
+  /**
+   * After a `MOVE` that ended in `failure` without saying whether it applied,
+   * return when the file is at `to`, and throw what is known otherwise. The
+   * source is looked at first: a file no longer there has been renamed, so no
+   * move can land between the two reads.
+   */
+  async #assertMoved(ctx: Context, from: string, to: string, failure: unknown): Promise<void> {
+    let whereabouts: 'neither' | 'source' | 'unknown';
+    try {
+      if ((await this.#listedAs(ctx, from)) !== undefined) whereabouts = 'source';
+      else if ((await this.#listedAs(ctx, to)) !== undefined) return;
+      else if (await this.#listedInOwnFolders(ctx, to)) return;
+      else whereabouts = 'neither';
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      whereabouts = 'unknown';
+    }
+    throw moveFailure(failure, from, to, whereabouts);
+  }
+
+  /**
+   * Whether the file moved to `path` is listed under the vault's own spelling of
+   * its folders. A folder that held no file was in no listing before the move, so
+   * another spelling of it can have been sent.
+   */
+  async #listedInOwnFolders(ctx: Context, path: string): Promise<boolean> {
+    const { folder, name } = splitPath(path);
+    let found = '';
+    for (const asked of folder.split('/')) {
+      const { files } = await this.listFiles(ctx, found);
+      const identity = pathIdentity(asked);
+      const own = files.find((entry) => entry.endsWith('/') && pathIdentity(entry) === identity);
+      if (own === undefined) return false;
+      found += own;
+    }
+    return (await this.#listedAs(ctx, `${found}${name}`)) !== undefined;
   }
 
   /**
@@ -846,16 +1784,26 @@ export class ObsidianService {
    *      coddingtonbear/obsidian-local-rest-api#237). Always prefer delivered
    *      bytes or HEAD over the metadata field.
    *
-   * One attempt, never retried (HEAD is not in `RETRY_SAFE_METHODS`; a 404 is
-   * the answer, not a transient failure), and gates readable on path targets
-   * before issuing the HEAD.
+   * A transient failure is retried like that of any read, since a write waits on
+   * this one; a look that is only best-effort passes `limits`. A 404 is the
+   * answer. Gates readable on path targets before issuing the HEAD.
    */
-  async tryGetSize(ctx: Context, target: NoteTarget): Promise<number | null> {
+  async tryGetSize(
+    ctx: Context,
+    target: NoteTarget,
+    limits?: RequestLimits,
+  ): Promise<number | null> {
     if (target.type === 'path') {
       this.#policy.assertReadable(target.path, target.resolvedFrom);
     }
     const url = this.#targetToPath(target);
-    const res = await this.#request(ctx, url, { method: 'HEAD', noteRead: true, missingOk: true });
+    const res = await this.#request(ctx, url, {
+      method: 'HEAD',
+      noteRead: true,
+      missingOk: true,
+      retry: true,
+      ...limits,
+    });
     if (res.status === 404) return null;
     return parseContentLength(res, url);
   }
@@ -874,6 +1822,32 @@ export class ObsidianService {
       });
     }
     return size;
+  }
+
+  /**
+   * True when Obsidian's index holds a file at exactly this path, letter case
+   * included. `tryGetSize` asks the disk, which on macOS and Windows also
+   * answers for another spelling of the name. False for what the index leaves
+   * out: a path with a name that starts with a dot, and a file created a moment
+   * ago. No body is transferred, and a transient failure is retried. Throws
+   * `path_is_directory` for a folder.
+   *
+   * The plugin answers 404 for a file it finds only on the disk, or 500 when it
+   * knows no media type for the name (`license` for `LICENSE`). It knows one for
+   * `.md`, so a 500 there is a failure like any other.
+   */
+  async noteExists(ctx: Context, target: PathTarget, limits?: RequestLimits): Promise<boolean> {
+    this.#policy.assertReadable(target.path, target.resolvedFrom);
+    const res = await this.#request(ctx, this.#targetToPath(target), {
+      method: 'HEAD',
+      headers: { Accept: NOTE_JSON_ACCEPT },
+      noteRead: true,
+      missingOk: true,
+      retry: true,
+      unindexedOk: !isMdPath(target.path),
+      ...limits,
+    });
+    return res.ok;
   }
 
   // ── Listings ─────────────────────────────────────────────────────────────
@@ -1175,7 +2149,9 @@ export class ObsidianService {
    * A text search for a caller paging through its hits, whose page this call
    * serves ends at index `pageEnd`: each hit's match locations capped at
    * `maxMatchesPerHit`, and only the hits whose filename starts with
-   * `pathPrefix` when one is given. Unscoped, every page runs `searchText`.
+   * `pathPrefix`, compared as `prefixForm` writes both, when one is given;
+   * `outsidePrefix` counts the hits it leaves out, readable ones all.
+   * Unscoped, every page runs `searchText`.
    * Under a read scope a call without `walk` searches fresh and, when the
    * prefixed hits run past `pageEnd`, so a later page will read them, stores
    * the capped hits, unprefixed, under a new walk id, returned as
@@ -1196,24 +2172,27 @@ export class ObsidianService {
     },
     walk: string | undefined,
     pageEnd: number,
-  ): Promise<{ hits: ClippedTextHit[]; walk?: string }> {
+  ): Promise<{ hits: ClippedTextHit[]; outsidePrefix: number; walk?: string }> {
     const { contextLength, maxMatchesPerHit, pathPrefix, query } = search;
-    const prefixed = (hits: ClippedTextHit[]) =>
-      pathPrefix ? hits.filter((hit) => hit.filename.startsWith(pathPrefix)) : hits;
+    const prefix = prefixForm(pathPrefix ?? '');
+    const prefixed = (all: ClippedTextHit[]) => {
+      const hits = prefix ? all.filter((hit) => prefixForm(hit.filename).startsWith(prefix)) : all;
+      return { hits, outsidePrefix: all.length - hits.length };
+    };
     const searchFresh = async () =>
       (await this.searchText(ctx, query, contextLength)).map((hit) =>
         clipMatches(hit, maxMatchesPerHit),
       );
-    if (!this.#policy.restrictsReads) return { hits: prefixed(await searchFresh()) };
+    if (!this.#policy.restrictsReads) return prefixed(await searchFresh());
     const key = JSON.stringify([query, contextLength, maxMatchesPerHit]);
     const stored = this.#readWalk(walk, 'text', key);
-    if (stored) return { hits: prefixed(stored.hits), walk: stored.id };
+    if (stored) return { ...prefixed(stored.hits), walk: stored.id };
     const hits = await searchFresh();
     const page = prefixed(hits);
-    if (page.length <= pageEnd || ctx.signal.aborted) return { hits: page };
+    if (page.hits.length <= pageEnd || ctx.signal.aborted) return page;
     const copies = storedTextHits(key, hits, WALK_STORE_CHARS);
     const id = copies && this.#storeWalk({ mode: 'text', key, ...copies });
-    return id === undefined ? { hits: page } : { hits: page, walk: id };
+    return id === undefined ? page : { ...page, walk: id };
   }
 
   /**
@@ -1509,12 +2488,23 @@ export class ObsidianService {
    * there. `createIfMissing` marks the create-capable variant and gates it as
    * a write, which is what makes `OBSIDIAN_READ_ONLY` and
    * `OBSIDIAN_WRITE_PATHS` constrain it — the creation happens inside Obsidian
-   * and never passes through any other write check.
+   * and never passes through any other write check. The create-capable variant
+   * takes the path's turn like any other write; an open of an existing file
+   * takes none.
+   *
+   * The plugin answers before Obsidian has acted and never says what it did.
+   * Obsidian reads the path as a link: it opens a file of that name in another
+   * folder when there is one, and puts a path without a folder in its default
+   * location for new notes. So a caller that has a file created looks for it
+   * afterwards.
+   *
+   * `place` is a heading or block to go to, as a link names it from its `#` on.
+   * The path is gated without it.
    */
   async openInUi(
     ctx: Context,
     path: string,
-    opts?: { newLeaf?: boolean; createIfMissing?: boolean },
+    opts?: { createIfMissing?: boolean; newLeaf?: boolean; place?: string },
   ): Promise<void> {
     if (opts?.createIfMissing) {
       this.#policy.assertWritable(path);
@@ -1524,9 +2514,11 @@ export class ObsidianService {
     const params = new URLSearchParams();
     if (opts?.newLeaf) params.set('newLeaf', 'true');
     const qs = params.toString();
-    await this.#request(ctx, `/open/${encodeVaultPath(path)}${qs ? `?${qs}` : ''}`, {
-      method: 'POST',
-    });
+    const link = `${encodeVaultPath(path)}${encodeURIComponent(opts?.place ?? '')}`;
+    const open = async (): Promise<void> => {
+      await this.#request(ctx, `/open/${link}${qs ? `?${qs}` : ''}`, { method: 'POST' });
+    };
+    await (opts?.createIfMissing ? this.withTurn(ctx, [path], open) : open());
   }
 
   // ── Internals ────────────────────────────────────────────────────────────
@@ -1534,16 +2526,14 @@ export class ObsidianService {
   /**
    * Resolve a write target to a gated path target. For path inputs, gates
    * `target.path` as a write before any upstream call. For non-path inputs
-   * (`active` / `periodic`) when restrictions are active, a JSON resolution
-   * fetch happens first (without gating, since the user has write authority
-   * on the resolved path or fails here), then the resolved path is gated.
+   * (`active` / `periodic`) a JSON resolution fetch happens first (without
+   * gating, since the user has write authority on the resolved path or fails
+   * here), then the resolved path is gated: a write needs a path to take the
+   * turn of.
    */
-  async #gateAsWrite(ctx: Context, target: NoteTarget): Promise<NoteTarget> {
+  async #gateAsWrite(ctx: Context, target: NoteTarget): Promise<PathTarget> {
     if (target.type === 'path') {
       this.#policy.assertWritable(target.path, target.resolvedFrom);
-      return target;
-    }
-    if (this.#policy.isUnrestricted) {
       return target;
     }
     const pinned = this.pinTarget(target, (await this.#rawGetNoteJson(ctx, target)).path);
@@ -1657,13 +2647,7 @@ export class ObsidianService {
     instruction: PatchInstruction,
   ): Promise<PatchFormat> {
     const format = await this.#markdownPatchFormat(ctx);
-    if (
-      format === '1' ||
-      instruction.targetType === 'frontmatter' ||
-      instruction.contentType !== 'json'
-    ) {
-      return format;
-    }
+    if (format === '1' || instruction.contentType !== 'json') return format;
     if (instruction.targetType === 'heading') return '1';
     const { content } = await this.#rawGetNoteJson(ctx, target);
     return isIsolatedBlockId(content, instruction.target) ? '1' : format;
@@ -1832,20 +2816,9 @@ export class ObsidianService {
       return { target: resolved, note, anchored: true, wireTarget: rawByPath?.get(resolved) };
     }
     if (repeats.length > 1) {
-      const display = displayPath(this.#targetToPath(target));
       const named =
         resolved === instruction.target ? `'${resolved}'` : `'${instruction.target}' (${resolved})`;
-      throw conflict(
-        `Heading ${named} occurs ${repeats.length} times in ${display}, so a section write cannot tell which one to edit.`,
-        {
-          path: display,
-          reason: 'ambiguous_section',
-          candidates: repeats,
-          recovery: {
-            hint: `Every heading in \`candidates\` has the same full path, so no section locator picks one. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry. obsidian_get_note with format "section" reads the first occurrence.`,
-          },
-        },
-      );
+      throw repeatedHeading(displayPath(this.#targetToPath(target)), named, repeats);
     }
 
     if (instruction.createTargetIfMissing !== true) {
@@ -2118,17 +3091,27 @@ export class ObsidianService {
       listRead?: boolean;
       /** Set on note reads that answer a missing note themselves: a 404 comes back as the response rather than `note_missing`. */
       missingOk?: boolean;
+      /** Set by `noteExists`: a 500 that names the file it read, in `Content-Disposition`, comes back as the response. */
+      unindexedOk?: boolean;
+      /** Called as each attempt goes out, so a caller can tell a first answer from one a retry got. */
+      onAttempt?: () => void;
+      /** Set on writes that answer a refused precondition themselves: a 412 comes back as the response. */
+      preconditionOk?: boolean;
       /** The request's cancellation, when it is narrower than `ctx.signal` (a search's deadline). */
       signal?: AbortSignal;
-      /** Set `false` for best-effort side-reads that must not retry on transient failures. */
+      /** Overrides `RETRY_SAFE_METHODS`: `false` for best-effort side-reads, `true` for a `HEAD` a call depends on. */
       retry?: boolean;
       /** Per-attempt timeout ceiling in ms (capped by `OBSIDIAN_REQUEST_TIMEOUT_MS`). */
       timeoutMs?: number;
+      /** The path a `MOVE` puts the file at, sent as its `Destination`. */
+      destination?: string;
     },
   ): Promise<UndiciResponse> {
     const url = `${this.#config.baseUrl}${pathAndQuery}`;
     const headers: Record<string, string> = {
       ...(init.headers ?? {}),
+      // The plugin decodes this header, so it takes the encoding a URL path does.
+      ...(init.destination !== undefined ? { Destination: encodeVaultPath(init.destination) } : {}),
       Authorization: `Bearer ${this.#config.apiKey}`,
     };
     const signal = init.signal ?? ctx.signal;
@@ -2151,6 +3134,7 @@ export class ObsidianService {
       remainingMs,
     }: RetryAttempt): Promise<UndiciResponse> => {
       const boundMs = Math.min(timeoutMs, remainingMs);
+      init.onAttempt?.();
       const res = await withRequestTimer(
         attempt,
         boundMs,
@@ -2169,10 +3153,15 @@ export class ObsidianService {
           this.#timeoutError(boundMs < timeoutMs ? 'call' : 'request', expiry, { timeoutMs }),
       );
       if (res.status === 404 && init.missingOk) return res;
+      if (res.status === 500 && init.unindexedOk && res.headers.has('content-disposition')) {
+        return res;
+      }
+      if (res.status === 412 && init.preconditionOk) return res;
       if (!res.ok) {
         await this.#throwForStatus(res, pathAndQuery, ctx, {
           method: init.method,
           listRead: init.listRead,
+          destination: init.destination,
           requestedUrl: url,
         });
       }
@@ -2185,7 +3174,7 @@ export class ObsidianService {
       return res;
     };
 
-    if (init.retry === false || !RETRY_SAFE_METHODS.has(init.method.toUpperCase())) {
+    if (!(init.retry ?? RETRY_SAFE_METHODS.has(init.method.toUpperCase()))) {
       return await exec({ signal, remainingMs: budgetMs });
     }
 
@@ -2273,6 +3262,18 @@ export class ObsidianService {
         recovery: { hint: TIMEOUT_HINT },
       },
       cause === undefined ? undefined : { cause },
+    );
+  }
+
+  /**
+   * `obsidian_timeout` for a call whose budget ended while it waited for a
+   * note's turn. Its write never went out, so it can be repeated as it is,
+   * unlike the timeouts above.
+   */
+  #turnTimeoutError(): McpError {
+    return timeout(
+      `This call's ${this.callBudgetMs / 1000} s budget ended while it waited for an earlier edit of the same note, so nothing was sent and the note is unchanged by this call.`,
+      { reason: 'obsidian_timeout', recovery: { hint: TURN_TIMEOUT_HINT } },
     );
   }
 
@@ -2408,7 +3409,9 @@ export class ObsidianService {
    * 404 (issue #122).
    *
    * `opts.method` is classification input only: the same upstream status and
-   * wording mean different things on a whole-file write than elsewhere.
+   * wording mean different things on a whole-file write than elsewhere. So is
+   * `opts.destination`, set on a `MOVE` alone; an error about that path carries
+   * it as `data.path`, being the caller's own input too.
    *
    * Issues #104, #116, #122, and #159.
    */
@@ -2416,7 +3419,12 @@ export class ObsidianService {
     res: UndiciResponse,
     path: string,
     ctx: Context,
-    opts: { method: string; listRead?: boolean | undefined; requestedUrl: string },
+    opts: {
+      destination?: string | undefined;
+      listRead?: boolean | undefined;
+      method: string;
+      requestedUrl: string;
+    },
   ): Promise<never> {
     // Read inside the attempt (`#send`), so this is the body already in memory.
     const text = await res.text();
@@ -2429,18 +3437,6 @@ export class ObsidianService {
       ...callerIdentifier(path),
       ...(reason !== undefined ? { reason } : {}),
     });
-    const contentPreexists = () =>
-      validationError(
-        `The supplied content already appears at the target in ${display}. Pass \`applyIfContentPreexists: true\` to force-apply, or change the content.`,
-        data('content_preexists'),
-        { cause },
-      );
-    const sectionTargetMissing = () =>
-      validationError(
-        `Section target not found in ${display}. Use \`obsidian_get_note\` with \`format: "document-map"\` to list available headings, blocks, and frontmatter fields, then retry with one of those locators.`,
-        data('section_target_missing'),
-        { cause },
-      );
 
     switch (res.status) {
       case 401:
@@ -2450,6 +3446,10 @@ export class ObsidianService {
           { cause },
         );
       case 403:
+        // Sent for the configuration folder, and for a name too long to look up, which the plugin takes for it.
+        if (opts.destination !== undefined && body?.errorCode === 40321) {
+          throw destinationRefused(opts.destination, cause);
+        }
         throw forbidden(
           'Obsidian Local REST API forbids this request. Check the plugin permissions.',
           data(),
@@ -2463,11 +3463,11 @@ export class ObsidianService {
          * The 1.x format reports the same miss as a 400 (below).
          */
         if (
-          /\bcould not resolve (?:heading|block|frontmatter) target\b|`within` index -?\d+ is out of range\b/i.test(
+          /\bcould not resolve (?:heading|block) target\b|`within` index -?\d+ is out of range\b/i.test(
             upstreamMsg,
           )
         ) {
-          throw sectionTargetMissing();
+          throw sectionTargetMissing(path, cause);
         }
         if (path.startsWith('/active/')) {
           throw notFound(
@@ -2505,6 +3505,17 @@ export class ObsidianService {
           throw notFound(
             `Unknown Obsidian command: ${display}. Use \`obsidian_list_commands\` to discover valid command IDs.`,
             data('command_unknown'),
+            { cause },
+          );
+        }
+        /**
+         * A plugin without the `MOVE` method answers as it does for a missing
+         * file, body included. Only the version it reports tells them apart.
+         */
+        if (opts.destination !== undefined && moveUnsupported(await this.#vaultCapabilities(ctx))) {
+          throw configurationError(
+            `This vault's Local REST API plugin cannot move files: version ${MOVE_ADDED_IN.join('.')} added that. ${display} is unchanged.`,
+            data('move_unsupported'),
             { cause },
           );
         }
@@ -2551,17 +3562,23 @@ export class ObsidianService {
             { cause },
           );
         }
+        if (
+          opts.destination !== undefined &&
+          (body?.errorCode === 40021 || body?.errorCode === 40022)
+        ) {
+          throw destinationRefused(opts.destination, cause);
+        }
         // Content-preexists is a more specific case nested inside the broader
         // "could not be applied" family — branch on it first so retries with
         // identical content surface the right reason and recovery (toggle
         // `applyIfContentPreexists`) instead of the general patch-rejection copy.
         if (/content-already-preexists-in-target/i.test(upstreamMsg)) {
-          throw contentPreexists();
+          throw contentPreexists(path, cause);
         }
         // The 1.x engine names a section the note lacks with the `invalid-target`
         // reason token; 2.0 answers the same miss with a 404 (above).
         if (/\binvalid-target\b/i.test(upstreamMsg)) {
-          throw sectionTargetMissing();
+          throw sectionTargetMissing(path, cause);
         }
         // Local REST API returns 400 with errorCode 40005 when the target note's
         // existing YAML frontmatter cannot be parsed (on PATCH or document-map
@@ -2608,7 +3625,27 @@ export class ObsidianService {
       default: {
         // markdown-patch 2.0 refuses duplicate content with a 409; 1.x with the 400 above.
         if (res.status === 409 && /\balready contains the content\b/i.test(upstreamMsg)) {
-          throw contentPreexists();
+          throw contentPreexists(path, cause);
+        }
+        /**
+         * A `MOVE` refused over its destination, with the file still in place.
+         * The plugin looks for a file there itself (409) and passes on what
+         * Obsidian's rename and the disk refuse after that as a 500: a name that
+         * was taken in between, one with a character the system forbids, a
+         * reserved or badly ended one on Windows, one that is too long.
+         */
+        if (opts.destination !== undefined) {
+          const refusal = /\bFailed to move file: (.{0,40})/i.exec(upstreamMsg)?.[1] ?? '';
+          if (body?.errorCode === 40920 || /^Destination file already exists/i.test(refusal)) {
+            throw conflict(
+              `'${opts.destination}' already exists.`,
+              { path: opts.destination, reason: 'file_exists' },
+              { cause },
+            );
+          }
+          if (/^(?:File names? (?:cannot|is forbidden)|ENAMETOOLONG)\b/i.test(refusal)) {
+            throw destinationRefused(opts.destination, cause);
+          }
         }
         /**
          * A whole-file `PUT` or `POST` creates the note through Obsidian's
@@ -2710,6 +3747,121 @@ export function trimSlashes(path: string): string {
 }
 
 /**
+ * The text a whole file given as JSON holds: a string's own characters, any
+ * other value serialized without spaces. The server does this because the plugin
+ * can't be relied on to: 5.5.0 and later write a value that isn't a string and
+ * then answer 500, and every version refuses to append one.
+ */
+function textOfJson(content: string, path: string): string {
+  const value = parseJsonContent(content.replace(/^\uFEFF/, ''), path);
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** A file's bytes as text: a leading byte-order mark left out, U+FFFD for each byte that doesn't decode. */
+function decodeText(bytes: Uint8Array): string {
+  return new TextDecoder().decode(bytes);
+}
+
+/** `file` with `note` when both hold the same text, so nothing parsed from an older text goes with a newer one. */
+function withSameNote(file: FileText, note: NoteJson): EditableText {
+  return note.content === file.text ? { ...file, note } : file;
+}
+
+/**
+ * `note` with the properties and tags its text holds. Obsidian reads them from
+ * `.md` files alone, so the plugin reports none for any other Markdown file.
+ */
+function withOwnMetadata(note: NoteJson): NoteJson {
+  if (isMdPath(note.path) || !takesMarkdown(note.path, note.content)) return note;
+  const frontmatter = propertiesIn(note.content);
+  const tags = listTagsFromContent(note.content, frontmatter);
+  return { ...note, frontmatter, tags: [...new Set([...tags.frontmatter, ...tags.inline])] };
+}
+
+/** The failure of a property write that `editProperty` refused, with nothing written. */
+function propertyError(
+  path: string,
+  { operation, target: key }: PatchInstruction,
+  refused: Extract<PropertyEdit, { ok: false }>,
+): McpError {
+  const spellings = refused.otherSpellings;
+  const literals = [key, ...spellings];
+  if (refused.reason === 'missing') {
+    const hint =
+      spellings.length > 0
+        ? `, but it has ${describeSpellings(spellings)}.`
+        : '. Names match exactly, letter case included.';
+    return validationError(
+      `${path} has no property named '${key}'${hint}`,
+      { path, reason: 'section_target_missing' },
+      { literals },
+    );
+  }
+  const verb = operation === 'replace' ? 'set' : `${operation} to`;
+  return validationError(
+    `Cannot ${verb} the property '${key}' in ${path}: ${refused.problem}`,
+    {
+      path,
+      reason: refused.reason === 'type_mismatch' ? 'patch_rejected' : 'frontmatter_invalid',
+    },
+    { literals },
+  );
+}
+
+/** True for the failure of a request on a note path that holds no file. */
+function isNoteMissing(err: unknown): boolean {
+  return err instanceof McpError && err.data?.reason === 'note_missing';
+}
+
+/** The names that start a section address in the plugin's URLs, as in `/vault/Note.md/heading/Plan`. */
+const RESERVED_NAMES: ReadonlySet<string> = new Set(['block', 'heading', 'frontmatter']);
+
+/** What to do about a `reserved_name` under a path list, where no tool can create the file. */
+const RESERVED_NAME_SCOPED_HINT =
+  'Choose a path without that name, or ask the user to create the file in Obsidian: once it is there, it can be read, written, and opened.';
+
+/**
+ * Run a whole-file write to `path`, and rethrow its 404 as `reserved_name` when
+ * the path holds one of {@link RESERVED_NAMES}. The plugin looks for a file at
+ * the path before it takes such a name for a section address, so only a file
+ * that is not there yet is out of reach, percent-encoded or not.
+ *
+ * With `restrictsReads` no tool creates a file there, since
+ * `obsidian_open_in_ui` then goes through this API too. The hint says so in
+ * place of the one the write tools declare, which sends the caller to that tool.
+ */
+async function namingReservedName<T>(
+  path: string,
+  { restrictsReads }: PathPolicy,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await write();
+  } catch (err) {
+    const name = path.split(/[/\\]/).find((segment) => RESERVED_NAMES.has(segment));
+    if (name === undefined || !isNoteMissing(err)) throw err;
+    throw validationError(
+      `The Local REST API cannot create ${path}: it reads the name '${name}' in a path as the start of a section address. Nothing was written.`,
+      {
+        path,
+        reason: 'reserved_name',
+        ...(restrictsReads ? { recovery: { hint: RESERVED_NAME_SCOPED_HINT } } : {}),
+      },
+      { cause: err },
+    );
+  }
+}
+
+/**
+ * `content` as the note reads back once the plugin has written it: without a
+ * leading byte-order mark, which its body parser drops, and lone surrogates
+ * replaced as UTF-8 encoding replaces them.
+ */
+function storedText(content: string): string {
+  return content.toWellFormed().replace(/^\uFEFF/, '');
+}
+
+/**
  * Encode a vault-relative path for the URL. Splits on `/` and `\` (so
  * Windows-style separators are honored), URL-encodes each segment, and
  * rejoins with `/` since the Local REST API plugin expects forward slashes.
@@ -2743,6 +3895,28 @@ export function encodeVaultPath(path: string): string {
     }
   }
   return segments.map((seg) => encodeURIComponent(seg)).join('/');
+}
+
+/** `path` as the vault writes one: names joined by single slashes, none leading. Throws `path_traversal` as `encodeVaultPath` does. */
+function vaultPath(path: string): string {
+  return decodeURIComponent(encodeVaultPath(path));
+}
+
+/**
+ * `path` as Obsidian names a file it creates or renames: a no-break space
+ * becomes a plain one, and accents are composed. The plugin compares the
+ * spelling it is sent with what is on the disk, so one Obsidian would change
+ * has to be changed before that: sent as typed, a name that is taken, or a
+ * folder that is there, comes back as an unexplained `500`.
+ */
+export function asObsidianNames(path: string): string {
+  return normalizeNames(path.replace(/[\u00a0\u202f]/g, ' '), 'NFC');
+}
+
+/** The folder part of a vault path, `''` at the root, and the name after it. */
+function splitPath(path: string): { folder: string; name: string } {
+  const at = path.lastIndexOf('/');
+  return { folder: path.slice(0, Math.max(0, at)), name: path.slice(at + 1) };
 }
 
 /**
@@ -3020,6 +4194,100 @@ function atLeastVersion(version: string | undefined, floor: readonly number[]): 
   return true;
 }
 
+/** True when the plugin reports a version from before `MOVE`. A report that could not be read says nothing. */
+function moveUnsupported(capabilities: VaultStatus | undefined): boolean {
+  const version = capabilities?.versions?.self;
+  return version !== undefined && !atLeastVersion(version, MOVE_ADDED_IN);
+}
+
+/** `invalid_destination` for a path Obsidian, or the disk under it, does not take. */
+function destinationRefused(destination: string, cause: Error): McpError {
+  return validationError(
+    `Obsidian does not accept '${destination}' as a file path: a name in it is too long, reserved, or holds a character this vault's system does not allow, such as ':'.`,
+    { path: destination, reason: 'invalid_destination' },
+    { cause },
+  );
+}
+
+/** Whether a `MOVE` that failed with `err` can have been carried out: it got no answer, or a `5xx`. */
+function mayHaveMoved(err: unknown): boolean {
+  if (!(err instanceof McpError)) return true;
+  const { reason, status } = err.data ?? {};
+  return (
+    reason === 'obsidian_timeout' ||
+    reason === 'obsidian_unreachable' ||
+    (typeof status === 'number' && status >= 500)
+  );
+}
+
+/**
+ * `failure`, a `MOVE`'s, with where the file was found afterwards: its message
+ * goes on with that, and its hint says how to go on. A move that got no answer
+ * can still be waiting in Obsidian, which is why repeating it blindly is never
+ * the advice.
+ */
+function moveFailure(
+  failure: unknown,
+  from: string,
+  to: string,
+  whereabouts: 'neither' | 'source' | 'unknown',
+): unknown {
+  if (!(failure instanceof McpError)) return failure;
+  // The plugin answers 500. A 502 to 504 comes from a proxy before it, and the move can still be going on.
+  const answered = failure.data?.status === 500;
+  const pending = answered
+    ? ''
+    : ' The move may be waiting behind an earlier one, and can still happen.';
+  const found = {
+    neither: `Obsidian now lists it at neither '${from}' nor '${to}'.`,
+    source: `The file is still at '${from}'.${pending}`,
+    unknown: `Checking where the file is failed too, so it may be at '${from}' or at '${to}'.${pending}`,
+  }[whereabouts];
+  const check =
+    'Look for the file with obsidian_list_notes, and repeat the call only if it has not moved.';
+  const { hint } = (failure.data?.recovery ?? {}) as { hint?: string };
+  return new McpError(
+    failure.code,
+    `${failure.message} ${found}`,
+    {
+      ...failure.data,
+      path: from,
+      recovery: {
+        hint: answered
+          ? `${check} A name used as a folder in the destination may be a file: if so, choose another destination.`
+          : failure.data?.reason === 'obsidian_unreachable'
+            ? `${hint} ${check}`
+            : `Obsidian may be showing an "Update links" dialog that someone has to answer first: ask the user to look. ${check}`,
+      },
+    },
+    { cause: failure, literals: [from, to] },
+  );
+}
+
+/**
+ * `failure`, of a request a move makes before its `MOVE`, saying that nothing
+ * was moved, with a hint that fits a call that can simply be repeated. What such
+ * a request finds out about the source is an answer and comes back as it is.
+ */
+export function unsentMove(failure: unknown, from: string): unknown {
+  if (!(failure instanceof McpError)) return failure;
+  const { reason, recovery } = failure.data ?? {};
+  if (reason === 'note_missing' || reason === 'path_is_directory') return failure;
+  const own = (recovery as { hint?: string } | undefined)?.hint;
+  const hint =
+    reason === 'obsidian_unreachable'
+      ? 'Confirm Obsidian is running with the Local REST API plugin enabled, then repeat the call as it is.'
+      : own === undefined || reason === 'obsidian_timeout'
+        ? 'Repeat the call as it is. If it keeps failing, check that Obsidian responds.'
+        : own;
+  return new McpError(
+    failure.code,
+    `${failure.message} The move was not sent, and '${from}' is unchanged.`,
+    { ...failure.data, path: from, recovery: { hint } },
+    { cause: failure, literals: [from] },
+  );
+}
+
 /** The period segment of a `/periodic/…` request path, for message copy. */
 function periodOf(urlPath: string): string {
   return /^\/periodic\/(daily|weekly|monthly|quarterly|yearly)\//.exec(urlPath)?.[1] ?? 'periodic';
@@ -3051,9 +4319,6 @@ function patchRejection(upstreamMsg: string, errorCode: unknown): string | undef
   if (/table-content-incorrect-column-count|\bcell\(s\);.*\bcolumn\(s\)/i.test(upstreamMsg)) {
     return "a row's cell count does not match the table's column count";
   }
-  if (/content-not-mergeable|\bnot mergeable\b|\bcannot be merged\b/i.test(upstreamMsg)) {
-    return "the value cannot be merged with the field's current value — append and prepend need two lists, two objects, or two strings";
-  }
   if (errorCode === 40081 || /\bcontent-type-invalid\b/i.test(upstreamMsg)) {
     return 'the content does not have the shape this target takes';
   }
@@ -3084,6 +4349,90 @@ function callerIdentifier(
     return { commandId: displayPath(urlPath) };
   }
   return {};
+}
+
+/** The section a write names is not in the note at `urlPath`. */
+function sectionTargetMissing(urlPath: string, cause?: unknown): McpError {
+  return validationError(
+    `Section target not found in ${displayPath(urlPath)}. Use \`obsidian_get_note\` with \`format: "document-map"\` to list available headings, blocks, and frontmatter fields, then retry with one of those locators.`,
+    { ...callerIdentifier(urlPath), reason: 'section_target_missing' },
+    { cause },
+  );
+}
+
+/** A write to a heading whose full path several headings of the note at `path` have. `named` is the heading, quoted. */
+function repeatedHeading(path: string, named: string, candidates: string[]): McpError {
+  return conflict(
+    `Heading ${named} occurs ${candidates.length} times in ${path}, so a section write cannot tell which one to edit.`,
+    {
+      path,
+      reason: 'ambiguous_section',
+      candidates,
+      recovery: {
+        hint: `Every heading in \`candidates\` has the same full path, so no section locator picks one. Rename all but one of them so each path is unique — obsidian_replace_in_note can rewrite a heading line — then retry. obsidian_get_note with format "section" reads the first occurrence.`,
+      },
+    },
+  );
+}
+
+/** The failure of a rename or a delete that `changeSection` refused, with nothing written. */
+function sectionRefused(
+  path: string,
+  { target, type }: ChangeableSection,
+  { operation }: SectionChange,
+  refused: SectionRefusal,
+): McpError {
+  const { reason } = refused;
+  const named = type === 'heading' ? `'${target}'` : `'^${target}'`;
+  switch (reason) {
+    case 'section_target_missing': {
+      const { candidates } = refused;
+      if (candidates.length === 0) return sectionTargetMissing(`/vault/${encodeVaultPath(path)}`);
+      return validationError(
+        `${path} has no heading with the full path ${named}. A ${operation} takes a heading only by its full path, and these end in that name: ${candidates.join(', ')}.`,
+        {
+          path,
+          reason,
+          candidates,
+          recovery: {
+            hint: `If this repeats a call that may already have applied, read the note's document map before anything else: once the section is gone or renamed, nothing is left to do. Otherwise retry with the path in \`candidates\` that you mean as \`section.target\`.`,
+          },
+        },
+        { literals: candidates },
+      );
+    }
+    case 'ambiguous_section':
+      if (type === 'heading') return repeatedHeading(path, named, refused.candidates);
+      return conflict(
+        `The block ID ${named} occurs more than once in ${path}, so a ${operation} cannot tell which block it means.`,
+        {
+          path,
+          reason,
+          recovery: {
+            hint: 'Change the ID on all but one of the blocks with obsidian_replace_in_note, matching the text around it, then retry.',
+          },
+        },
+      );
+    case 'invalid_name':
+      return validationError(
+        `Cannot rename ${type} ${named} in ${path} to the name in \`content\`: ${refused.problem}. Nothing was written.`,
+        { path, reason },
+      );
+    case 'nested_block':
+      return validationError(
+        `Cannot delete ${type} ${named} in ${path}: ${refused.problem}. Nothing was written.`,
+        { path, reason },
+      );
+  }
+}
+
+/** An append or a prepend whose content the section in the note at `urlPath` already holds. */
+function contentPreexists(urlPath: string, cause?: unknown): McpError {
+  return validationError(
+    `The supplied content already appears at the target in ${displayPath(urlPath)}. Pass \`applyIfContentPreexists: true\` to force-apply, or change the content.`,
+    { ...callerIdentifier(urlPath), reason: 'content_preexists' },
+    { cause },
+  );
 }
 
 /**
@@ -3149,6 +4498,22 @@ function classifyFetchRejection(err: unknown, phase: 'body' | 'request'): McpErr
         );
   }
   return;
+}
+
+/** Resolves after `ms`, or rejects with the reason of `signal` as soon as it aborts. */
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**

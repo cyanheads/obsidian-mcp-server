@@ -85,11 +85,15 @@ const RETRY_SAFE: ReadonlyArray<readonly [string, Call]> = [
   ['GET', (s, c) => s.listTags(c)],
   ['PUT', (s, c) => s.writeNote(c, { type: 'path', path: 'N.md' }, 'x')],
   ['DELETE', (s, c) => s.deleteNote(c, { type: 'path', path: 'N.md' })],
+  ['HEAD (tryGetSize)', (s, c) => s.tryGetSize(c, { type: 'path', path: 'N.md' })],
 ];
 
 const SINGLE_ATTEMPT: ReadonlyArray<readonly [string, Call]> = [
   ['POST', (s, c) => s.searchText(c, 'q')],
-  ['HEAD (tryGetSize)', (s, c) => s.tryGetSize(c, { type: 'path', path: 'N.md' })],
+  [
+    'HEAD (tryGetSize, best-effort)',
+    (s, c) => s.tryGetSize(c, { type: 'path', path: 'N.md' }, { retry: false }),
+  ],
 ];
 
 const patchBlock: Call = (s, c) =>
@@ -106,6 +110,19 @@ const pluginReport = () =>
     status: 200,
     headers: { 'content-type': 'application/json' },
   });
+
+/** The note a block PATCH reads before it is sent. */
+const noteWithBlock = () =>
+  mockResponse(
+    JSON.stringify({
+      path: 'N.md',
+      content: 'para ^b1\n',
+      frontmatter: {},
+      tags: [],
+      stat: { ctime: 1, mtime: 1, size: 9 },
+    }),
+    { status: 200, headers: { 'content-type': 'application/vnd.olrapi.note+json' } },
+  );
 
 function serviceOver(fetchImpl: ObsidianFetch): ObsidianService {
   return new ObsidianService(makeTestConfig({ baseUrl: BASE_URL }), fetchImpl);
@@ -215,13 +232,17 @@ describe('ObsidianService connection failure (issue #136)', () => {
   });
 
   it('PATCH throws typed on its first attempt', async () => {
-    const { calls, fetchImpl } = sequencedFetch(pluginReport, REFUSED.bun());
+    const { calls, fetchImpl } = sequencedFetch(pluginReport, noteWithBlock, REFUSED.bun());
 
     await expect(patchBlock(serviceOver(fetchImpl), createMockContext())).rejects.toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
       data: { reason: 'obsidian_unreachable' },
     });
-    expect(calls.map((c) => c.init.method)).toEqual(['GET', 'PATCH']);
+    expect(calls.map((c) => `${c.init.method} ${new URL(c.url).pathname}`)).toEqual([
+      'GET /',
+      'GET /vault/N.md',
+      'PATCH /vault/N.md',
+    ]);
   });
 
   /**

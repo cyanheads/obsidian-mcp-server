@@ -8,6 +8,13 @@ export type PeriodicPeriod = 'daily' | 'weekly' | 'monthly' | 'quarterly' | 'yea
 
 /** A note addressed by its vault-relative path. */
 export interface PathTarget {
+  /**
+   * Set when `path` was resolved from an `active` or `periodic` target for a
+   * write, and the note JSON that named it held a NUL in a file that isn't
+   * `.md`. An edit refuses it (`not_text`) without downloading it again; a
+   * whole-file write or a delete takes it like any other file.
+   */
+  binary?: true;
   path: string;
   /**
    * Set when `path` was resolved from an `active` or `periodic` target: that
@@ -39,11 +46,19 @@ export interface NoteStat {
 }
 
 export interface NoteJson {
+  /** Vault paths of the notes that link to this one, from Obsidian's link index. */
+  backlinks?: string[];
   content: string;
   frontmatter: Record<string, unknown>;
   path: string;
   stat: NoteStat;
   tags: string[];
+  /**
+   * Hash of `content`, accepted in `If-Match`. Absent before plugin 5.5.0. It
+   * differs from the raw read's `ETag` on a file with a byte-order mark or
+   * invalid UTF-8, since that one hashes the bytes on disk.
+   */
+  version?: string;
 }
 
 export interface DocumentMap {

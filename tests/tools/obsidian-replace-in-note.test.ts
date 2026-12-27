@@ -7,14 +7,17 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
+import { obsidianAppendToNote } from '@/mcp-server/tools/definitions/obsidian-append-to-note.tool.js';
 import { obsidianReplaceInNote } from '@/mcp-server/tools/definitions/obsidian-replace-in-note.tool.js';
 import type { NoteTarget } from '@/services/obsidian/types.js';
 import {
   contractErrorOf,
   installMovingTargetVault,
   MOVING_TARGET_NOTES,
+  markdownText,
   setupHarness,
 } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 
@@ -658,6 +661,23 @@ describe('obsidian_replace_in_note / empty properties block', () => {
     ]);
   });
 
+  it.each([
+    ['LF', '---\n---\nBody\n', 'a: 1', '---\na: 1\n---\nBody\n'],
+    ['CRLF', '---\r\n---\r\nBody\r\n', 'a: 1', '---\r\na: 1\r\n---\r\nBody\r\n'],
+    ['its own line ending', '---\n---\nBody\n', 'a: 1\n', '---\na: 1\n---\nBody\n'],
+  ])(
+    'keeps the closing fence on its own line when properties fill an empty block: %s',
+    async (_label, before, replace, after) => {
+      const { counts, written } = await replaceIn(
+        before,
+        [{ search: '^', replace, useRegex: true }],
+        'frontmatter',
+      );
+      expect(written).toBe(after);
+      expect(counts).toEqual([[1, 0]]);
+    },
+  );
+
   it('reassembles an empty block byte-identically around a body edit', async () => {
     const after = EMPTY_BLOCK.replace('Draft text.', 'Final text.');
     const getBody = stubReplaceFlow(EMPTY_BLOCK, Buffer.byteLength(after, 'utf8'));
@@ -675,6 +695,428 @@ describe('obsidian_replace_in_note / empty properties block', () => {
     expect(out.perReplacement).toEqual([
       { search: 'Draft', count: 1, bodyCount: 1, frontmatterCount: 0 },
     ]);
+  });
+});
+
+type ReplacementInput = { search: string; replace: string } & Partial<
+  Record<'caseSensitive' | 'flexibleWhitespace' | 'replaceAll' | 'useRegex' | 'wholeWord', boolean>
+>;
+
+/**
+ * Run `replacements` over a note holding `content` through the production
+ * result pipeline: the output, the rendered text, and the bytes written, which
+ * stay `undefined` when nothing was.
+ */
+async function replaceIn(
+  content: string,
+  replacements: ReplacementInput[],
+  scope: 'body' | 'both' | 'frontmatter' = 'body',
+) {
+  const pool = harness.current().pool;
+  let written: string | undefined;
+  pool
+    .intercept({ path: '/vault/N.md', method: 'GET' })
+    .reply(200, noteJson(content), { headers: { 'content-type': 'application/json' } });
+  pool.intercept({ path: '/vault/N.md', method: 'PUT' }).reply((opts) => {
+    written = String(opts.body ?? '');
+    return { statusCode: 200, data: '' };
+  });
+  pool.intercept({ path: '/vault/N.md', method: 'HEAD' }).reply(200, '', cl(0));
+
+  const res = await runToolContract(obsidianReplaceInNote, {
+    target: { type: 'path', path: 'N.md' },
+    scope,
+    replacements,
+  });
+  expect(res.isError, JSON.stringify(res.structuredContent)).toBeFalsy();
+  const structured = res.structuredContent as { notice?: string };
+  return {
+    counts: obsidianReplaceInNote.output
+      .parse(structured)
+      .perReplacement.map(({ bodyCount, frontmatterCount }) => [frontmatterCount, bodyCount]),
+    notice: structured.notice,
+    text: (res.content ?? []).map((c) => (c.type === 'text' ? c.text : '')).join(''),
+    written,
+  };
+}
+
+describe('obsidian_replace_in_note / what each option matches and writes', () => {
+  it.each<[string, string, ReplacementInput, string, number]>([
+    ['first match only', 'a a a', { search: 'a', replace: 'b', replaceAll: false }, 'b a a', 1],
+    ['no overlap', 'aaa', { search: 'aa', replace: 'b' }, 'ba', 1],
+    ['`$&` as text', 'cost', { search: 'cost', replace: "$& $1 $'" }, "$& $1 $'", 1],
+    [
+      '`$&` as text, any case',
+      'Cost COST',
+      { search: 'cost', replace: '$&', caseSensitive: false },
+      '$& $&',
+      2,
+    ],
+    [
+      'first match only, any case',
+      'Cost COST',
+      { search: 'cost', replace: 'x', caseSensitive: false, replaceAll: false },
+      'x COST',
+      1,
+    ],
+    [
+      'regex characters as text, any case',
+      'a.b A.B axb',
+      { search: 'a.b', replace: 'x', caseSensitive: false },
+      'x x axb',
+      2,
+    ],
+    [
+      'no Unicode case folding',
+      'mass maſs',
+      { search: 'MASS', replace: 'x', caseSensitive: false },
+      'x maſs',
+      1,
+    ],
+    [
+      '`$&` as text, flexible whitespace',
+      'x  \n foo',
+      { search: ' foo', replace: '$&', flexibleWhitespace: true },
+      'x$&',
+      1,
+    ],
+    [
+      'whitespace-only search, flexible whitespace',
+      'a \n b\tc',
+      { search: '  ', replace: '_', flexibleWhitespace: true },
+      'a_b_c',
+      2,
+    ],
+    [
+      'regex groups by number, name, and whole match',
+      'ann@home',
+      { search: '(?<who>\\w+)@(\\w+)', replace: '$2@$<who> ($&)', useRegex: true },
+      'home@ann (ann@home)',
+      1,
+    ],
+    [
+      'regex, first match only',
+      'a1 a2',
+      { search: 'a(\\d)', replace: '$1', useRegex: true, replaceAll: false },
+      '1 a2',
+      1,
+    ],
+    [
+      'regex `^` once per text',
+      'a\nb',
+      { search: '^', replace: '> ', useRegex: true },
+      '> a\nb',
+      1,
+    ],
+    [
+      'regex without the `u` flag',
+      '😀',
+      { search: '^.', replace: '', useRegex: true },
+      '\ude00',
+      1,
+    ],
+    [
+      'regex escaped hyphen',
+      'foo-bar',
+      { search: 'foo\\-bar', replace: 'x', useRegex: true },
+      'x',
+      1,
+    ],
+    [
+      'a search longer than a compiled regex can be',
+      `${'(é) '.repeat(500_000)}end`,
+      { search: '(é) '.repeat(500_000), replace: '' },
+      'end',
+      1,
+    ],
+  ])('%s', async (_label, before, replacement, after, count) => {
+    const { counts, written } = await replaceIn(before, [replacement]);
+    expect(written).toBe(after);
+    expect(counts).toEqual([[0, count]]);
+  });
+
+  it('accepts a 1,024-character regex and refuses one longer, or with nested quantifiers', async () => {
+    const { counts } = await replaceIn('b', [
+      { search: `b${'a?'.repeat(511)}$`, replace: '', useRegex: true },
+    ]);
+    expect(counts).toEqual([[0, 1]]);
+
+    for (const search of ['a'.repeat(1025), '(a+)+']) {
+      stubReadOnly('b');
+      expect(
+        await contractErrorOf(obsidianReplaceInNote, {
+          target: { type: 'path', path: 'N.md' },
+          replacements: [{ search, replace: '', useRegex: true }],
+        }),
+      ).toMatchObject({ data: { reason: 'regex_unsafe' } });
+    }
+  });
+});
+
+describe('obsidian_replace_in_note / a literal search too long to compile', () => {
+  // It starts and ends in an ASCII letter: V8 runs any other exact search as a string search, at any length.
+  const LONG = `${'e (é) '.repeat(400_000)}e`;
+
+  it.each<[string, Record<string, boolean>]>([
+    ['caseSensitive: false', { caseSensitive: false }],
+    ['wholeWord: true', { wholeWord: true }],
+    ['flexibleWhitespace: true', { flexibleWhitespace: true }],
+  ])('fails as search_too_long with %s, without repeating the search', async (_label, options) => {
+    stubReadOnly(`${LONG}end`);
+    const error = await contractErrorOf(obsidianReplaceInNote, {
+      target: { type: 'path', path: 'N.md' },
+      replacements: [
+        { search: 'end', replace: 'fin' },
+        { search: LONG, replace: '', ...options },
+      ],
+    });
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'search_too_long',
+        recovery: { hint: expect.stringContaining('`caseSensitive: true`') },
+      },
+    });
+    expect(error.message).toContain('`replacements[1].search`');
+    expect(JSON.stringify(error).length).toBeLessThan(1_000);
+  });
+});
+
+/** The rule's own table is in `tests/tools/_shared/replace-match.test.ts`; these prove the wiring. */
+describe('obsidian_replace_in_note / wholeWord', () => {
+  const NOTE = 'Zoë met José and Jos. Zoëlla wrote C++. Привет';
+
+  it.each<[string, string]>([
+    ['Jos', 'Zoë met José and _. Zoëlla wrote C++. Привет'],
+    ['Zoë', '_ met José and Jos. Zoëlla wrote C++. Привет'],
+    ['José', 'Zoë met _ and Jos. Zoëlla wrote C++. Привет'],
+    ['Zoëlla', 'Zoë met José and Jos. _ wrote C++. Привет'],
+    ['C++', 'Zoë met José and Jos. Zoëlla wrote _. Привет'],
+    ['Привет', 'Zoë met José and Jos. Zoëlla wrote C++. _'],
+  ])('changes only the whole word %s, literally and by regex', async (search, after) => {
+    for (const useRegex of [false, true]) {
+      const { counts, written } = await replaceIn(NOTE, [
+        {
+          search: useRegex ? search.replaceAll('+', '\\+') : search,
+          replace: '_',
+          wholeWord: true,
+          useRegex,
+        },
+      ]);
+      expect(written).toBe(after);
+      expect(counts).toEqual([[0, 1]]);
+    }
+  });
+
+  it('expands `$1`, `$<name>`, and `$&` from the caller’s own groups in regex mode only', async () => {
+    const regex = await replaceIn('Zoë Zoëlla', [
+      { search: '(Z)(?<rest>oë)', replace: '$<rest>$1[$&]', useRegex: true, wholeWord: true },
+    ]);
+    expect(regex.written).toBe('oëZ[Zoë] Zoëlla');
+
+    const literal = await replaceIn('Zoë Zoëlla', [
+      { search: 'Zoë', replace: '$1 $<rest> $&', wholeWord: true },
+    ]);
+    expect(literal.written).toBe('$1 $<rest> $& Zoëlla');
+  });
+
+  it('runs a regex that is valid only without the `u` flag', async () => {
+    const { written } = await replaceIn('a foo-bar foo-bars', [
+      { search: 'foo\\-bar', replace: 'x', useRegex: true, wholeWord: true },
+    ]);
+    expect(written).toBe('a x foo-bars');
+  });
+
+  it.each([['a)|(?:b'], [')('], ['(']])(
+    'refuses the invalid regex %j as regex_invalid',
+    async (search) => {
+      stubReadOnly('a b');
+      expect(
+        await contractErrorOf(obsidianReplaceInNote, {
+          target: { type: 'path', path: 'N.md' },
+          replacements: [{ search, replace: 'x', useRegex: true, wholeWord: true }],
+        }),
+      ).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'regex_invalid',
+          recovery: {
+            hint: 'Use a valid ECMAScript regex, or set useRegex to false to match `search` as a literal string.',
+          },
+        },
+      });
+    },
+  );
+
+  it('applies the length and nested-quantifier limits to the caller’s pattern alone', async () => {
+    const { counts } = await replaceIn(`x ${'é'.repeat(1024)} y`, [
+      { search: 'é'.repeat(1024), replace: '', useRegex: true, wholeWord: true },
+    ]);
+    expect(counts).toEqual([[0, 1]]);
+
+    for (const search of ['é'.repeat(1025), '(a+)+']) {
+      stubReadOnly('b');
+      expect(
+        await contractErrorOf(obsidianReplaceInNote, {
+          target: { type: 'path', path: 'N.md' },
+          replacements: [{ search, replace: '', useRegex: true, wholeWord: true }],
+        }),
+      ).toMatchObject({ data: { reason: 'regex_unsafe' } });
+    }
+  });
+});
+
+/** Each check has its own table in `tests/tools/_shared/replace-match.test.ts`; these prove the wiring. */
+describe('obsidian_replace_in_note / notice for a replacement that matched nothing', () => {
+  it('names every option that would have matched, and writes nothing', async () => {
+    const { counts, notice, text, written } = await replaceIn(
+      '---\ntitle: Weekly sync\n---\n\n# Weekly Sync\n',
+      [{ search: 'Weekly sync', replace: 'Standup' }],
+    );
+    const line =
+      '`replacements[0]` matched nothing. It would have had 1 match with `scope: "frontmatter"`, or 1 match with `caseSensitive: false`.';
+    expect(notice).toBe(line);
+    expect(text).toContain(`> ${line}`);
+    expect(counts).toEqual([[0, 0]]);
+    expect(written).toBeUndefined();
+  });
+
+  it('gives each failing replacement its own line, by index, and skips the ones that matched', async () => {
+    const { counts, notice, written } = await replaceIn('foo Kickoff\n', [
+      { search: 'foo', replace: 'bar' },
+      { search: 'foo', replace: 'baz' },
+      { search: 'kickoff', replace: 'x' },
+    ]);
+    expect(notice).toBe(
+      '`replacements[1]` matched nothing. An earlier replacement in this call changed the text it would have matched.\n`replacements[2]` matched nothing. It would have had 1 match with `caseSensitive: false`.',
+    );
+    expect(counts).toEqual([
+      [0, 1],
+      [0, 0],
+      [0, 0],
+    ]);
+    expect(written).toBe('bar Kickoff\n');
+  });
+
+  it('sends no notice when every replacement matched', async () => {
+    const { notice, text } = await replaceIn('foo bar\n', [
+      { search: 'foo', replace: 'a' },
+      { search: 'bar', replace: 'b' },
+    ]);
+    expect(notice).toBeUndefined();
+    expect(text).not.toContain('replacements[');
+  });
+
+  it.each([
+    ['a backtick', "it's `ok`", 'It’s `ok`', 'U+2019'],
+    ['a line break', "it's ok *now*", 'It’s ok\n*now*', 'U+2019, U+000A'],
+  ])(
+    'renders a quoted spelling holding %s so it reads back as written',
+    async (_label, search, spelling, points) => {
+      const { notice, text } = await replaceIn(`${spelling}\n`, [{ search, replace: 'x' }]);
+      expect(notice).toContain('1 match with `search` as the note spells it');
+      const read = `replacements[0] matched nothing. It would have had 1 match with search as the note spells it, ${spelling} (${points}).`;
+      expect(markdownText(notice ?? '')).toBe(read);
+      expect(markdownText(text)).toContain(read);
+    },
+  );
+});
+
+describe('obsidian_replace_in_note / calls sharing a note', () => {
+  const replace = (replacements: ReplacementInput[], target: NoteTarget = N) =>
+    runToolContract(obsidianReplaceInNote, { target, replacements });
+  const N: NoteTarget = { type: 'path', path: 'N.md' };
+
+  it.each(['5.6.0', '5.4.0'] as const)(
+    'keeps both of two parallel edits, and an append beside one — plugin %s',
+    async (plugin) => {
+      const vault = installNoteVault({ 'N.md': 'w1 w2\n' }, { plugin });
+      const results = await Promise.all([
+        replace([{ search: 'w1', replace: 'one' }]),
+        replace([{ search: 'w2', replace: 'two' }]),
+        runToolContract(obsidianAppendToNote, { target: N, content: 'three\n' }),
+      ]);
+      expect(results.map((r) => r.structuredContent)).toMatchObject([
+        { totalReplacements: 1, previousSizeInBytes: 6, currentSizeInBytes: 7 },
+        { totalReplacements: 1, previousSizeInBytes: 7, currentSizeInBytes: 8 },
+        { previousSizeInBytes: 8, currentSizeInBytes: 14 },
+      ]);
+      expect(vault.text('N.md')).toBe('one two\nthree\n');
+    },
+  );
+
+  it('describes the attempt that was written when an outside write makes it start over', async () => {
+    const vault = installNoteVault({ 'N.md': 'foo Bar\n' });
+    let edits = 0;
+    vault.before = ({ method }) => {
+      if (method === 'PUT' && edits++ === 0) vault.outside('N.md', 'foo foo bar\n');
+    };
+    const res = await replace([
+      { search: 'foo', replace: 'x' },
+      { search: 'bar', replace: 'y' },
+      { search: 'zed', replace: 'z', caseSensitive: false },
+    ]);
+    expect(vault.text('N.md')).toBe('x x y\n');
+    expect(res.structuredContent).toEqual({
+      path: 'N.md',
+      totalReplacements: 3,
+      perReplacement: [
+        { search: 'foo', count: 2, bodyCount: 2, frontmatterCount: 0 },
+        { search: 'bar', count: 1, bodyCount: 1, frontmatterCount: 0 },
+        { search: 'zed', count: 0, bodyCount: 0, frontmatterCount: 0 },
+      ],
+      previousSizeInBytes: 12,
+      currentSizeInBytes: 6,
+      notice:
+        '`replacements[2]` matched nothing. These checks found nothing either: any mix of letter case, whitespace, quote, dash, and accent forms.',
+    });
+  });
+
+  it('writes nothing when an outside write takes the match away', async () => {
+    const vault = installNoteVault({ 'N.md': 'foo\n' });
+    vault.before = ({ method }) => {
+      if (method === 'PUT') vault.outside('N.md', 'Foo!\n');
+    };
+    const res = await replace([{ search: 'foo', replace: 'x' }]);
+    expect(vault.text('N.md')).toBe('Foo!\n');
+    expect(res.structuredContent).toMatchObject({
+      totalReplacements: 0,
+      previousSizeInBytes: 5,
+      currentSizeInBytes: 5,
+      notice:
+        '`replacements[0]` matched nothing. It would have had 1 match with `caseSensitive: false`.',
+    });
+  });
+
+  it('edits the text an active note holds once its turn comes', async () => {
+    const vault = installNoteVault({ 'N.md': 'foo\n' }, { active: 'N.md' });
+    vault.after = ({ route }) => {
+      if (route === '/active/') vault.outside('N.md', 'foo and more\n');
+    };
+    await replace([{ search: 'foo', replace: 'x' }], { type: 'active' });
+    expect(vault.text('N.md')).toBe('x and more\n');
+  });
+
+  it('fails conflict, with nothing written, on a note another program keeps changing', async () => {
+    const vault = installNoteVault({ 'N.md': 'foo\n' });
+    let version = 0;
+    vault.before = ({ method }) => {
+      if (method === 'PUT') vault.outside('N.md', `foo ${++version}\n`);
+    };
+    const error = await contractErrorOf(obsidianReplaceInNote, {
+      target: N,
+      replacements: [{ search: 'foo', replace: 'x' }],
+    });
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.Conflict,
+      data: {
+        reason: 'conflict',
+        recovery: {
+          hint: 'Read the note with obsidian_get_note to see what it holds, then repeat the call only if the change is not in it.',
+        },
+      },
+    });
+    expect(vault.text('N.md')).toBe(`foo ${version}\n`);
   });
 });
 

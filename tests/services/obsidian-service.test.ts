@@ -16,6 +16,7 @@ import {
   trimSlashes,
 } from '@/services/obsidian/obsidian-service.js';
 import type { NoteTarget } from '@/services/obsidian/types.js';
+import { FILES, type FileName } from '../file-samples.js';
 import {
   loadCapture,
   PROBE_BODY,
@@ -41,6 +42,7 @@ import {
   setupHarness,
   type TestHarness,
 } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 let pool: TestHarness['pool'];
@@ -278,10 +280,10 @@ describe('ObsidianService.patchNote header building (plugin v4.x)', () => {
       return { statusCode: 200, data: '' };
     });
 
-    await service.patchNote(ctx, { type: 'path', path: 'N.md' }, 'body', {
-      operation: 'replace',
-      targetType: 'frontmatter',
-      target: 'priority',
+    await service.patchNote(ctx, { type: 'path', path: 'N.md' }, '["a","b"]', {
+      operation: 'append',
+      targetType: 'block',
+      target: 'tbl',
       contentType: 'json',
     });
 
@@ -468,6 +470,9 @@ describe('ObsidianService.patchNote heading-leaf resolution', () => {
    */
   it('skips the map fetch for block targets', async () => {
     servePluginVersion(pool, '5.2.0');
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(200, noteJson('N.md', 'a block ^Section A\n'));
     const patched = capturePatchTarget();
 
     await expect(
@@ -479,21 +484,6 @@ describe('ObsidianService.patchNote heading-leaf resolution', () => {
       }),
     ).resolves.toBe('Section A');
     expect(patched.seen()).toBe('Section A');
-  });
-
-  it('skips the map fetch for frontmatter targets', async () => {
-    servePluginVersion(pool, '5.2.0');
-    const patched = capturePatchTarget();
-
-    await expect(
-      service.patchNote(ctx, { type: 'path', path: 'N.md' }, '"draft"', {
-        operation: 'replace',
-        targetType: 'frontmatter',
-        target: 'status',
-        contentType: 'json',
-      }),
-    ).resolves.toBe('status');
-    expect(patched.seen()).toBe('status');
   });
 
   /**
@@ -1083,6 +1073,139 @@ describe('ObsidianService.openInUi', () => {
   });
 });
 
+describe('ObsidianService.noteExists', () => {
+  const note = { type: 'path', path: 'Notes/N.md' } as const;
+
+  it.each([
+    [200, true],
+    [404, false],
+  ])('asks the index with one bodiless request: %i is %j', async (status, exists) => {
+    const sent: unknown[] = [];
+    const svc = new ObsidianService(makeTestConfig(), async (url, init) => {
+      const { Accept } = init.headers as Record<string, string>;
+      sent.push([init.method, new URL(url).pathname, Accept]);
+      return mockResponse(null, {
+        status,
+        headers: { 'content-disposition': 'attachment; filename="Notes/N.md"' },
+      });
+    });
+
+    expect(await svc.noteExists(ctx, note)).toBe(exists);
+    expect(sent).toEqual([['HEAD', '/vault/Notes/N.md', 'application/vnd.olrapi.note+json']]);
+  });
+
+  it('reports any other status as an error, never as a missing note', async () => {
+    const svc = new ObsidianService(makeTestConfig(), async () =>
+      mockResponse(null, { status: 401 }),
+    );
+    await expect(svc.noteExists(ctx, note)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Unauthorized,
+    });
+  });
+
+  /**
+   * For a file it reads from the disk instead of the index, the plugin sets
+   * `Content-Disposition`, then fails 500 when it knows no media type for the
+   * name: `license` for `LICENSE`, `board.canvas` for `Board.canvas`.
+   */
+  it.each([
+    ['license', true, false],
+    ['Boards/board.canvas', true, false],
+    ['license', false, 'error'],
+    ['Notes/N.md', true, 'error'],
+  ] as const)('a 500 for %s, naming the file: %j, is %j', async (path, named, outcome) => {
+    const svc = new ObsidianService(makeTestConfig(), async () =>
+      mockResponse(null, {
+        status: 500,
+        headers: named ? { 'content-disposition': `attachment; filename="${path}"` } : {},
+      }),
+    );
+    const answer = svc.noteExists(ctx, { type: 'path', path });
+    if (outcome === 'error') {
+      await expect(answer).rejects.toMatchObject({ data: { status: 500 } });
+    } else {
+      expect(await answer).toBe(outcome);
+    }
+  });
+
+  it('refuses a path outside the read scope before any request', async () => {
+    let requests = 0;
+    const svc = new ObsidianService(makeTestConfig({ readPaths: ['public'] }), async () => {
+      requests++;
+      return mockResponse(null, { status: 200 });
+    });
+    await expect(svc.noteExists(ctx, note)).rejects.toMatchObject({
+      data: { reason: 'path_forbidden' },
+    });
+    expect(requests).toBe(0);
+  });
+});
+
+describe('ObsidianService — reads that return a file’s text', () => {
+  const READS = {
+    getTextNote: async (svc: ObsidianService, target: NoteTarget) =>
+      (await svc.getTextNote(createMockContext(), target)).content,
+    getTextContent: (svc: ObsidianService, target: NoteTarget) =>
+      svc.getTextContent(createMockContext(), target),
+    getDocumentMap: async (svc: ObsidianService, target: NoteTarget) => {
+      await svc.getDocumentMap(createMockContext(), target);
+      return;
+    },
+  };
+  const NAMES = Object.keys(FILES) as FileName[];
+
+  describe.each(Object.entries(READS))('%s', (_name, read) => {
+    it.each(NAMES)('%s, by path and as the active file', async (name) => {
+      const file = FILES[name];
+      const vault = installNoteVault({ [name]: file.bytes }, { active: name });
+      for (const target of [{ type: 'path', path: name }, { type: 'active' }] as const) {
+        const result = read(vault.service, target);
+        if (file.read) {
+          const text = await result;
+          // The text of a byte-order mark is left out, and U+FFFD stands for each byte that did not decode.
+          if (text !== undefined) expect(text).toBe(new TextDecoder().decode(file.bytes));
+          continue;
+        }
+        const err = await rejectionOf(result);
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.data).toEqual({ path: name, reason: 'not_text' });
+      }
+    });
+  });
+
+  it('asks nothing extra of a .md note, and one raw read of any other file', async () => {
+    const vault = installNoteVault({ 'a.md': 'x\n', 'B.MD': 'x\n', 'a.csv': 'x\n' });
+    for (const path of ['a.md', 'B.MD', 'a.csv']) {
+      await vault.service.getTextNote(createMockContext(), { type: 'path', path });
+    }
+    expect(vault.log).toEqual([
+      'GET /vault/a.md',
+      'GET /vault/B.MD',
+      'GET /vault/a.csv',
+      'GET /vault/a.csv',
+    ]);
+  });
+
+  it('gates the path before the raw read', async () => {
+    const vault = installNoteVault(
+      { 'Private/r.pdf': FILES['report.pdf'].bytes },
+      { config: { readPaths: ['notes'] } },
+    );
+    for (const read of Object.values(READS)) {
+      const err = await rejectionOf(read(vault.service, { type: 'path', path: 'Private/r.pdf' }));
+      expect(err.data).toMatchObject({ reason: 'path_forbidden' });
+    }
+    expect(vault.log).toEqual([]);
+  });
+
+  it('getNoteJson and getNoteContent still answer for a PDF, which open and delete need', async () => {
+    const vault = installNoteVault({ 'r.pdf': FILES['report.pdf'].bytes });
+    const target = { type: 'path', path: 'r.pdf' } as const;
+    expect((await vault.service.getNoteJson(createMockContext(), target)).path).toBe('r.pdf');
+    expect(await vault.service.getNoteContent(createMockContext(), target)).toContain('%PDF');
+  });
+});
+
 describe('ObsidianService.tryGetSize / getSize', () => {
   it('returns the Content-Length header value on a 200 HEAD', async () => {
     pool
@@ -1203,6 +1326,17 @@ describe('ObsidianService directory guard on note reads', () => {
     );
 
     await expect(svc.tryGetSize(ctx, { type: 'path', path: 'Inbox' })).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'path_is_directory' },
+    });
+  });
+
+  it('noteExists rejects a folder instead of reporting it as a note', async () => {
+    const svc = new ObsidianService(makeTestConfig(), async () =>
+      mockResponse('', { status: 200, headers: listingHeaders }),
+    );
+
+    await expect(svc.noteExists(ctx, { type: 'path', path: 'Inbox' })).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'path_is_directory' },
     });
@@ -1478,7 +1612,7 @@ describe('ObsidianService periodic capability probe', () => {
       return { statusCode: 200, data: capabilityBody('5.0.1') };
     });
     pool
-      .intercept({ path: '/periodic/quarterly/', method: 'POST' })
+      .intercept({ path: '/periodic/quarterly/', method: 'GET' })
       .reply(400, { message: 'Specified period is not enabled', errorCode: 40000 });
 
     await expect(
@@ -1921,6 +2055,24 @@ describe('ObsidianService retry policy', () => {
       expect(attempts).toBe(2);
     });
 
+    it('noteExists (HEAD): retries on 503 then succeeds', async () => {
+      let attempts = 0;
+      pool.intercept({ path: '/vault/N.md', method: 'HEAD' }).reply(() => {
+        attempts++;
+        return { statusCode: 503 };
+      });
+      pool.intercept({ path: '/vault/N.md', method: 'HEAD' }).reply(() => {
+        attempts++;
+        return {
+          statusCode: 200,
+          responseOptions: { headers: { 'content-disposition': 'attachment' } },
+        };
+      });
+
+      expect(await service.noteExists(ctx, { type: 'path', path: 'N.md' })).toBe(true);
+      expect(attempts).toBe(2);
+    });
+
     it('getNoteContent (GET): retries on raw network errors then succeeds', async () => {
       let attempts = 0;
       pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply(() => {
@@ -2255,95 +2407,24 @@ describe('ObsidianService — write-gated target helpers (#194)', () => {
     });
     expect(allowedVault.requests).toEqual(['GET /periodic/daily/2026/10/01/']);
   });
-
-  it('getWritableNoteJson gates path targets before reading and active/periodic targets in a single GET', async () => {
-    const requests: string[] = [];
-    const fetchImpl: ObsidianFetch = async (url, init) => {
-      requests.push(`${(init.method ?? 'GET').toUpperCase()} ${new URL(url).pathname}`);
-      return mockResponse('', { status: 200 });
-    };
-    const svc = new ObsidianService(
-      makeTestConfig({ readPaths: ['readme.md', 'work'], writePaths: ['work'] }),
-      fetchImpl,
-    );
-
-    await expect(
-      svc.getWritableNoteJson(ctx, { type: 'path', path: 'README.md' }),
-    ).rejects.toMatchObject({
-      code: JsonRpcErrorCode.Forbidden,
-      data: {
-        reason: 'path_forbidden',
-        path: 'README.md',
-        op: 'write',
-        subreason: 'outside_write_paths',
-      },
-    });
-    expect(requests).toEqual([]);
-
-    // Read-scope-only config still refuses unreadable path with 0 requests.
-    const readOnlyScope = new ObsidianService(makeTestConfig({ readPaths: ['work'] }), fetchImpl);
-    await expect(
-      readOnlyScope.getWritableNoteJson(ctx, { type: 'path', path: 'Private/a.md' }),
-    ).rejects.toMatchObject({
-      code: JsonRpcErrorCode.Forbidden,
-      data: {
-        reason: 'path_forbidden',
-        path: 'Private/a.md',
-        op: 'read',
-        subreason: 'outside_read_paths',
-      },
-    });
-    expect(requests).toEqual([]);
-
-    // Non-path target resolving to readable-only path fails after 1 GET naming resolvedFrom.
-    const deniedVault = installMovingTargetVault({
-      readPaths: ['work'],
-      writePaths: ['other'],
-    });
-    await expect(
-      deniedVault.service.getWritableNoteJson(ctx, { type: 'active' }),
-    ).rejects.toMatchObject({
-      code: JsonRpcErrorCode.Forbidden,
-      data: {
-        reason: 'path_forbidden',
-        path: '(active file)',
-        op: 'write',
-        subreason: 'outside_write_paths',
-      },
-    });
-    expect(deniedVault.requests).toEqual(['GET /active/']);
-
-    // In-scope non-path target fetches once and returns both note and pinned path target.
-    const allowedVault = installMovingTargetVault({
-      readPaths: ['work'],
-      writePaths: ['work'],
-    });
-    const out = await allowedVault.service.getWritableNoteJson(ctx, { type: 'active' });
-    expect(out.note.path).toBe(MOVING_TARGET_NOTES.first);
-    expect(out.pinned).toEqual({
-      type: 'path',
-      path: MOVING_TARGET_NOTES.first,
-      resolvedFrom: '(active file)',
-    });
-    expect(allowedVault.requests).toEqual(['GET /active/']);
-  });
 });
 
 describe('ObsidianService — HTTP 400 errorCode 40005 frontmatter_invalid (#195)', () => {
   it('classifies HTTP 400 errorCode 40005 as frontmatter_invalid on patchNote and getDocumentMap', async () => {
     servePluginVersion(pool, '5.6.0');
+    pool
+      .intercept({ path: '/vault/BrokenYaml.md', method: 'GET' })
+      .reply(200, noteJson('BrokenYaml.md', '---\na: [\n---\na block ^b\n'));
     pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
       errorCode: 40005,
       message: 'Document frontmatter could not be parsed.',
     });
 
     await expect(
-      service.patchNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, '"at-risk"', {
+      service.patchNote(ctx, { type: 'path', path: 'BrokenYaml.md' }, 'at risk', {
         operation: 'replace',
-        targetType: 'frontmatter',
-        target: 'status',
-        contentType: 'json',
-        createTargetIfMissing: true,
+        targetType: 'block',
+        target: 'b',
       }),
     ).rejects.toMatchObject({
       code: JsonRpcErrorCode.ValidationError,

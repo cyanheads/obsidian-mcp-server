@@ -7,14 +7,16 @@
 import { load as yamlLoad } from 'js-yaml';
 import { describe, expect, it } from 'vitest';
 import {
-  deleteFrontmatterKey,
-  type FrontmatterEdit,
-  findInvalidTags,
+  editProperty,
   frontmatterParseError,
+  type PropertyEdit,
+  splice,
+} from '@/services/obsidian/frontmatter-editor.js';
+import {
+  findInvalidTags,
   isValidTag,
   listTagsFromContent,
   reconcileTags,
-  splice,
   type TagLocation,
   type TagOperation,
   type TagReconcileResult,
@@ -28,7 +30,7 @@ import { expectLinearCost } from '../helpers.js';
  * refusal into a named failure; the refusals have their own describe below.
  */
 function deleteKey(content: string, key: string): string {
-  const edit = deleteFrontmatterKey(content, key);
+  const edit = editProperty(content, key, { op: 'delete' });
   if (!edit.ok) throw new Error(`expected an edit, got a refusal: ${edit.problem}`);
   return edit.content;
 }
@@ -45,13 +47,13 @@ function reconcile(
 }
 
 /** The refusal an unsafe block produces; fails the test when the helper edited instead. */
-function refusalOf(edit: FrontmatterEdit): string {
+function refusalOf(edit: PropertyEdit): string {
   if (edit.ok) throw new Error(`expected a refusal, got an edit: ${edit.content}`);
   return edit.problem;
 }
 
 const FM_BLOCK_RE = /^---\n([\s\S]*?)\n---\n?/;
-/** Mirrors `FM_RE` in the module under test — consumes the block and its fence terminator, nothing more. */
+/** Consumes the block and its fence terminator, nothing more. */
 const FM_SPLICE_RE = /^---\r?\n(?:[\s\S]*?\r?\n)?---\r?\n?/;
 
 function readFrontmatter(content: string): Record<string, unknown> {
@@ -67,7 +69,7 @@ function bodyOf(content: string): string {
   return m ? content.slice(m[0].length) : content;
 }
 
-describe('deleteFrontmatterKey', () => {
+describe('editProperty / delete, read back', () => {
   it('removes a single root key and preserves the body', () => {
     const input = ['---', 'title: Hello', 'author: casey', '---', '', 'Body line.'].join('\n');
     const out = deleteKey(input, 'title');
@@ -590,6 +592,21 @@ describe('reconcileTags / remove inline — byte fidelity', () => {
     const r = reconcile(input, ['drop'], 'remove', 'inline');
     expect(r.content).toBe(expected);
     expect(r.applied).toEqual(['drop']);
+  });
+
+  /** The space between two tags is the left boundary of the second, whichever of them goes. */
+  it.each([
+    ['another tag', 'foo #keep #drop bar', 'foo #keep bar'],
+    ['several other tags', '#a #b #c #drop', '#a #b #c'],
+    ['a glued pair', '#a#b #drop\n', '#a#b\n'],
+    ['another tag, over a tab', '#keep\t#drop\tend', '#keep\tend'],
+    ['another tag, each time', '#drop #keep #drop #keep #drop', '#keep #keep'],
+    ['an all-digit run', '#1984 #drop', '#1984'],
+  ])('removes a tag one space after %s', (_label, input, expected) => {
+    const r = reconcile(input, ['drop'], 'remove', 'inline');
+    expect(r.content).toBe(expected);
+    expect(r.applied).toEqual(['drop']);
+    expect(r.skipped).toEqual([]);
   });
 
   it('leaves the note alone when the only occurrence is inside a fence', () => {
@@ -1413,11 +1430,11 @@ describe('wikilink spans stay linear in note length', () => {
 
 /**
  * Issues #123 and #124. Both helpers back a read-modify-write, so a block they
- * cannot re-emit faithfully has to come back as a refusal rather than a
+ * cannot edit faithfully has to come back as a refusal rather than a
  * best-effort rewrite: the alternative is a PUT that drops properties the
- * caller never named, or a bare `-32603` from the emitter.
+ * caller never named.
  */
-describe('mutation helpers refuse a block they cannot re-emit', () => {
+describe('mutation helpers refuse a block they cannot edit safely', () => {
   const UNPARSEABLE = '---\na: "unterminated\nkeep: yes\n---\nBody\n';
   const SCALAR_ROOT = '---\nParagraph between rules\n---\nBody after';
   const DANGLING_ALIAS = '---\nbad: *missing\nvictim: delete-me\n---\nbody';
@@ -1428,8 +1445,8 @@ describe('mutation helpers refuse a block they cannot re-emit', () => {
     ['a non-mapping YAML root', SCALAR_ROOT, 'anything'],
     ['an alias with no anchor', DANGLING_ALIAS, 'victim'],
     ['a delete that would orphan an alias', ANCHOR_OWNER, 'base'],
-  ])('deleteFrontmatterKey refuses on %s', (_label, content, key) => {
-    expect(refusalOf(deleteFrontmatterKey(content, key)).length).toBeGreaterThan(0);
+  ])('a property delete refuses on %s', (_label, content, key) => {
+    expect(refusalOf(editProperty(content, key, { op: 'delete' })).length).toBeGreaterThan(0);
   });
 
   it.each([
@@ -1457,7 +1474,7 @@ describe('mutation helpers refuse a block they cannot re-emit', () => {
     );
   });
 
-  it('frontmatterParseError reports an alias the emitter cannot resolve', () => {
+  it('frontmatterParseError reports an alias with no anchor', () => {
     expect(frontmatterParseError('bad: *missing\nkeep: yes')).toBeDefined();
   });
 });
@@ -1587,11 +1604,10 @@ describe('reconcileTags / frontmatter — the shapes with no sequence to edit', 
 });
 
 /**
- * Issue #125 3a. `doc.toString()` emits LF whatever it parsed, and the fences
- * were hard-coded to LF, so a CRLF note came back with an LF block above a
- * CRLF body.
+ * Issue #125 3a. New lines take the block's own line ending, or the body's when
+ * the note had no block.
  */
-describe('serializeFrontmatter / the block keeps its own line ending', () => {
+describe('frontmatter edits / the block keeps its own line ending', () => {
   it('re-emits an existing CRLF block as CRLF, fences included', () => {
     const input = '---\r\ntitle: a\r\ntags:\r\n  - x\r\n---\r\n\r\nBody.\r\n';
     const out = reconcile(input, ['y'], 'add', 'frontmatter').content;
@@ -1623,7 +1639,7 @@ describe('serializeFrontmatter / the block keeps its own line ending', () => {
  * with it and nothing else — the first content line's own indentation is
  * content.
  */
-describe('serializeFrontmatter / dropping the block spares body indentation', () => {
+describe('frontmatter edits / dropping the block spares body indentation', () => {
   it.each([
     [
       'an indented code block',
@@ -2547,5 +2563,181 @@ describe('reconcileTags inline deduplication', () => {
     if (!both.ok) return;
     expect(both.content).toBe('---\ntags:\n  - alpha\n---\nBody #alpha\n');
     expect(both.applied).toEqual(['alpha']);
+  });
+});
+
+/**
+ * Obsidian ends the block at the first line after the opening `---` that holds
+ * only `---` and optional spaces or tabs, whether the lines end in LF, CRLF, or
+ * a lone CR.
+ */
+describe('splice / the closing line', () => {
+  it.each([
+    ['a space after the closing ---', '---\na: 1\n--- \nbody\n', 'a: 1', 'body\n'],
+    ['spaces and a tab after it', '---\na: 1\n---  \t\nbody\n', 'a: 1', 'body\n'],
+    ['a space after it at the end of the file', '---\na: 1\n--- ', 'a: 1', ''],
+    ['---- before it', '---\na: 1\n---- x\nb: 2\n---\nbody\n', 'a: 1\n---- x\nb: 2', 'body\n'],
+    ['--- # x before it', '---\na: 1\n--- # x\n---\nbody\n', 'a: 1\n--- # x', 'body\n'],
+    ['---abc before it', '---\na: 1\n---abc\n---\nbody\n', 'a: 1\n---abc', 'body\n'],
+    [
+      'an empty block above a later ---',
+      '---\n---\na: b\n\n---\nmore\n',
+      '',
+      'a: b\n\n---\nmore\n',
+    ],
+    ['lone CR line endings', '---\ra: 1\r---\rbody\r', 'a: 1', 'body\r'],
+  ])('finds the block with %s', (_label, input, yamlText, body) => {
+    const s = splice(input);
+    expect(s).toMatchObject({ hasFrontmatter: true, yamlText, body });
+    expect(s.open + s.yamlText + s.close + s.body).toBe(input);
+  });
+
+  it.each([
+    ['---- x', '---\na: 1\n---- x\nbody\n'],
+    ['--- # x', '---\na: 1\n--- # x\nbody\n'],
+    ['a no-break space after ---', '---\na: 1\n---\u00a0\nbody\n'],
+  ])('reads no block when the only candidate is %s', (_label, input) => {
+    expect(splice(input)).toMatchObject({ hasFrontmatter: false, body: input });
+  });
+});
+
+/** The rest of the block is the caller's text: its numbers, quotes, comments, and list styles stay as typed. */
+describe('one property changes and every other line keeps its bytes', () => {
+  const NOTE = [
+    '---',
+    '# reviewed by hand',
+    'title: "Report" # final',
+    'aliases: [x, y]',
+    'zip: 02134',
+    'id: 12345678901234567890',
+    'version: 1.10',
+    '---',
+    'Body',
+    '',
+  ].join('\n');
+
+  it('adds a tag', () => {
+    expect(reconcile(NOTE, ['t'], 'add', 'frontmatter').content).toBe(
+      NOTE.replace('version: 1.10\n', 'version: 1.10\ntags:\n  - t\n'),
+    );
+  });
+
+  it('deletes a property', () => {
+    expect(deleteKey(NOTE, 'zip')).toBe(NOTE.replace('zip: 02134\n', ''));
+  });
+
+  it('keeps the comment line above a deleted property', () => {
+    expect(deleteKey(NOTE, 'title')).toBe(NOTE.replace('title: "Report" # final\n', ''));
+  });
+
+  it('keeps the text of the other tags', () => {
+    const at = (tags: string) => `---\ntags: ${tags}\n---\nBody`;
+    expect(reconcile(at('[007, x]'), ['y'], 'add', 'frontmatter').content).toBe(at('[007, x, y]'));
+    expect(reconcile(at('[007, x, 1.10]'), ['x'], 'remove', 'frontmatter').content).toBe(
+      at('[007, 1.10]'),
+    );
+  });
+
+  it('edits a block whose closing --- has a trailing space in place', () => {
+    const input = '---\ntags: [x]\n--- \nBody #in\n';
+    expect(reconcile(input, ['y'], 'add', 'frontmatter').content).toBe(
+      '---\ntags: [x, y]\n--- \nBody #in\n',
+    );
+    expect(deleteKey(input, 'tags')).toBe('Body #in\n');
+  });
+
+  it('fills an empty block and leaves a later --- line in the body', () => {
+    expect(
+      reconcile('---\n---\nstatus: text\n\n---\nmore', ['y'], 'add', 'frontmatter').content,
+    ).toBe('---\ntags:\n  - y\n---\nstatus: text\n\n---\nmore');
+    expect(listTagsFromContent('---\n---\nBody #in\n\n---\nmore', {}).inline).toEqual(['in']);
+  });
+
+  it('deletes a property whose name is written as a number, by that name', () => {
+    expect(deleteKey('---\n2024: x\nkeep: 1\n---\nBody', '2024')).toBe('---\nkeep: 1\n---\nBody');
+    expect(deleteKey('---\n1.10: x\nkeep: 1\n---\nBody', '1.1')).toBe('---\nkeep: 1\n---\nBody');
+  });
+
+  it('keeps comments when a tag is added to a block of only comments', () => {
+    expect(reconcile('---\n# note\n---\nBody', ['y'], 'add', 'frontmatter').content).toBe(
+      '---\n# note\ntags:\n  - y\n---\nBody',
+    );
+  });
+
+  it('never drops a value under tags that holds no tag', () => {
+    const at = (tags: string) => `---\ntags: ${tags}\n---\nBody`;
+    expect(reconcile(at('42'), ['y'], 'add', 'frontmatter').content).toBe(
+      '---\ntags:\n  - 42\n  - y\n---\nBody',
+    );
+    expect(reconcileTags(at('{a: 1}'), ['y'], 'add', 'frontmatter')).toMatchObject({
+      ok: false,
+      reason: 'frontmatter_invalid',
+    });
+  });
+});
+
+/** Obsidian takes tags from the first property named `tags` in any letter case, even an empty one. */
+describe('tags / the property Obsidian takes them from', () => {
+  it('lists, adds to, and removes from Tags', () => {
+    const input = '---\nTags: [x]\n---\nBody';
+    expect(listTagsFromContent(input, { Tags: ['x'] }).frontmatter).toEqual(['x']);
+    expect(reconcile(input, ['y'], 'add', 'frontmatter').content).toBe(
+      '---\nTags: [x, y]\n---\nBody',
+    );
+    expect(reconcile(input, ['x'], 'remove', 'frontmatter').content).toBe('Body');
+  });
+
+  it.each([
+    ['Tags', '---\nTags:\ntags: [x]\n---\nBody', { Tags: null, tags: ['x'] }],
+    ['tags', '---\ntags:\nTags: [x]\n---\nBody', { tags: null, Tags: ['x'] }],
+  ])('uses the first, %s, when a second spelling holds tags', (name, input, frontmatter) => {
+    expect(listTagsFromContent(input, frontmatter).frontmatter).toEqual([]);
+    expect(reconcile(input, ['y'], 'add', 'frontmatter').content).toBe(
+      input.replace(`${name}:\n`, `${name}:\n  - y\n`),
+    );
+  });
+});
+
+/** A tag is compared whole, with every tag on the note before the edit. */
+describe('reconcileTags / a tag that differs only in letter case', () => {
+  const BOTH = '---\ntags: [draft, DRAFT]\n---\nBody #dRaft end\n';
+
+  it.each<[string, string, string[], TagOperation, TagLocation, unknown]>([
+    [
+      'add names an inline spelling when it writes to the frontmatter',
+      'Body #draft end\n',
+      ['Draft'],
+      'add',
+      'frontmatter',
+      [{ tag: 'Draft', spellings: ['draft'] }],
+    ],
+    [
+      'add names every spelling, in note order',
+      BOTH,
+      ['Draft'],
+      'add',
+      'both',
+      [{ tag: 'Draft', spellings: ['draft', 'DRAFT', 'dRaft'] }],
+    ],
+    [
+      'remove names the spelling of a tag it did not find',
+      BOTH,
+      ['Draft', 'none'],
+      'remove',
+      'both',
+      [{ tag: 'Draft', spellings: ['draft', 'DRAFT', 'dRaft'] }],
+    ],
+    ['remove of a tag that is there names nothing', BOTH, ['draft'], 'remove', 'both', []],
+    [
+      'the exact tag elsewhere on the note counts',
+      '---\ntags: [DRAFT]\n---\nBody #draft end\n',
+      ['draft'],
+      'add',
+      'frontmatter',
+      [],
+    ],
+    ['a nested tag is another tag', 'Body #draft end\n', ['Draft/x'], 'add', 'both', []],
+  ])('%s', (_label, input, tags, operation, location, expected) => {
+    expect(reconcile(input, tags, operation, location).otherSpellings).toEqual(expected);
   });
 });

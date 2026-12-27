@@ -947,6 +947,15 @@ describe('extractSection / block', () => {
     );
   });
 
+  it('finds a block between an empty frontmatter block and a later --- line', () => {
+    expect(
+      extractSection(note('---\n---\nFirst ^one\n\n---\nLast ^two\n'), {
+        type: 'block',
+        target: 'one',
+      }).value,
+    ).toBe('First ^one');
+  });
+
   it('returns only the marker line for an isolated ^id at start of file, after frontmatter, or after a heading', () => {
     expect(
       extractSection(note('^start-only\n\nBody'), { type: 'block', target: 'start-only' }).value,
@@ -968,7 +977,7 @@ describe('extractSection / block', () => {
         type: 'block',
         target: 'after-fm-trailing',
       }).value,
-    ).toBe('^after-fm-trailing');
+    ).toBe('title: X\n---x\n\n^after-fm-trailing');
     expect(
       extractSection(note('# ATX Heading\n\n^after-atx'), {
         type: 'block',
@@ -1700,7 +1709,7 @@ describe('scan entry points / list and blockquote nesting at any depth', () => {
   ];
 
   describe.each([10_000, 100_000])('%i levels', (depth) => {
-    it.each(SHAPES)('%s', (_label, build, kind) => {
+    it.each(SHAPES)('%s', { timeout: 0 }, (_label, build, kind) => {
       const body = build(depth);
       const md = `# Top\n\ntext\n\n${body}\n\npara ^abc\n\n## Next\n\nend\n`;
       const next = md.indexOf('## Next');

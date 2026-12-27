@@ -180,18 +180,8 @@ describe('v2Instruction', () => {
     expect(v2Instruction(write({ target: '::A::B::C' }), 'x').target).toEqual(['', 'A', 'B', 'C']);
   });
 
-  it.each(['block', 'frontmatter'] as const)('keeps a %s target as a string', (targetType) => {
-    expect(v2Instruction(write({ targetType, target: 'a::b' }), 'x').target).toBe('a::b');
-  });
-
-  it('parses a JSON frontmatter value and keeps a markdown one as text', () => {
-    const fm = write({ targetType: 'frontmatter', target: 'k', operation: 'replace' });
-    expect(v2Instruction({ ...fm, contentType: 'json' }, '[1,"a",null]').value).toEqual([
-      1,
-      'a',
-      null,
-    ]);
-    expect(v2Instruction(fm, '[1]').value).toBe('[1]');
+  it('keeps a block target as a string', () => {
+    expect(v2Instruction(write({ targetType: 'block', target: 'a::b' }), 'x').target).toBe('a::b');
   });
 
   it('wraps an all-string array as one table row and leaves any other JSON array as written', () => {
@@ -204,7 +194,7 @@ describe('v2Instruction', () => {
 
   it('rejects `json` content that does not parse', () => {
     expect(() =>
-      v2Instruction(write({ targetType: 'frontmatter', contentType: 'json' }), '{nope'),
+      v2Instruction(write({ targetType: 'block', contentType: 'json' }), '{nope'),
     ).toThrow(expect.objectContaining({ code: JsonRpcErrorCode.ValidationError }));
   });
 

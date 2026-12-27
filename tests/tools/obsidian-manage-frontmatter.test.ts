@@ -11,12 +11,11 @@ import { obsidianManageFrontmatter } from '@/mcp-server/tools/definitions/obsidi
 import type { NoteTarget } from '@/services/obsidian/types.js';
 import {
   installMovingTargetVault,
-  instructionOf,
   MOVING_TARGET_NOTES,
   markdownText,
-  servePluginVersion,
   setupHarness,
 } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 
@@ -34,6 +33,24 @@ const noteJson = (content: string, frontmatter: Record<string, unknown>) => ({
   tags: [],
   stat: { ctime: 0, mtime: 0, size: content.length },
 });
+
+type ContractResult = Awaited<ReturnType<typeof runToolContract>>;
+const resultOf = (res: ContractResult) =>
+  (res.structuredContent as { result: Record<string, unknown> }).result;
+const errorOf = (res: ContractResult) => (res.structuredContent as { error: unknown }).error;
+const textOf = (res: ContractResult) =>
+  res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+/** One call on the note at `path`, through the contract a client sees. */
+const call = (
+  op: {
+    key: string;
+    newKey?: string | undefined;
+    operation: 'get' | 'set' | 'delete' | 'rename';
+    value?: unknown;
+  },
+  path = 'N.md',
+) => runToolContract(obsidianManageFrontmatter, { target: { type: 'path', path }, ...op });
 
 describe('obsidian_manage_frontmatter / get', () => {
   it('returns the value when the key exists', async () => {
@@ -164,106 +181,51 @@ describe('obsidian_manage_frontmatter / get', () => {
 });
 
 describe('obsidian_manage_frontmatter / set', () => {
-  it('PATCHes a 2.0 frontmatter instruction on plugin v5.x and reports it on both surfaces', async () => {
-    const pool = harness.current().pool;
-    pool
-      .intercept({ path: '/vault/N.md', method: 'HEAD' })
-      .reply(200, '', { headers: { 'content-length': '50' } });
-    servePluginVersion(pool, '5.2.0');
+  it('writes the note back with only that property changed, and reports it on both surfaces', async () => {
+    const before = '---\n# by hand\nid: 12345678901234567890 # keep\n---\nbody é\n';
+    const vault = installNoteVault({ 'N.md': before });
+    const res = await call({ operation: 'set', key: 'tags', value: ['a'] });
 
-    let instruction: Record<string, unknown> = {};
-    let contentType = '';
-    pool.intercept({ path: '/vault/N.md', method: 'PATCH' }).reply((opts) => {
-      instruction = instructionOf(opts);
-      contentType = opts.headers['Content-Type'] ?? opts.headers['content-type'] ?? '';
-      return { statusCode: 200, data: '' };
-    });
-    pool
-      .intercept({ path: '/vault/N.md', method: 'GET' })
-      .reply(200, noteJson('---\ntags:\n  - a\n---\nbody', { tags: ['a'] }), {
-        headers: { 'content-type': 'application/json' },
-      });
-
-    const res = await runToolContract(obsidianManageFrontmatter, {
-      operation: 'set',
-      target: { type: 'path', path: 'N.md' },
-      key: 'tags',
-      value: ['a'],
-    });
-
-    expect(res.isError).toBeFalsy();
-    expect(contentType).toBe('application/vnd.olrapi.patch-instruction+json');
-    expect(instruction).toEqual({
-      targetType: 'frontmatter',
-      target: 'tags',
-      operation: 'replace',
-      value: ['a'],
-      createTargetIfMissing: true,
-      rejectIfContentPreexists: true,
-    });
-    const after = '---\ntags:\n  - a\n---\nbody';
+    expect(vault.text('N.md')).toBe(
+      '---\n# by hand\nid: 12345678901234567890 # keep\ntags:\n  - a\n---\nbody é\n',
+    );
+    expect(vault.log).toEqual(['GET /vault/N.md', 'PUT /vault/N.md', 'HEAD /vault/N.md']);
     expect(res.structuredContent).toEqual({
       result: {
         operation: 'set',
         path: 'N.md',
         key: 'tags',
-        frontmatter: { tags: ['a'] },
-        previousSizeInBytes: 50,
-        currentSizeInBytes: Buffer.byteLength(after, 'utf8'),
+        frontmatter: { id: 12345678901234567000, tags: ['a'] },
+        previousSizeInBytes: 58,
+        currentSizeInBytes: 70,
       },
     });
-    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
-    expect(text).toBe(
+    expect(textOf(res)).toBe(
       [
         '**Frontmatter set `tags` in N.md**',
-        `*Size:* 50 → ${Buffer.byteLength(after, 'utf8')} bytes`,
+        '*Size:* 58 → 70 bytes',
         '',
-        '**Frontmatter (1 keys after change)**',
+        '**Frontmatter (2 keys after change)**',
+        '- `id`: `12345678901234567000`',
         '- `tags`: `["a"]`',
       ].join('\n'),
     );
   });
 
-  it('PATCHes the frontmatter field with JSON content type and refetches (plugin v4.x)', async () => {
-    const pool = harness.current().pool;
-    pool
-      .intercept({ path: '/vault/N.md', method: 'HEAD' })
-      .reply(200, '', { headers: { 'content-length': '50' } });
-    servePluginVersion(pool, '4.2.0');
+  it('writes nothing when the property already holds the value', async () => {
+    const vault = installNoteVault({ 'N.md': '---\nk: [1, 2]\n---\n' });
+    const res = await call({ operation: 'set', key: 'k', value: [1, 2] });
+    expect(resultOf(res)).toMatchObject({ previousSizeInBytes: 18, currentSizeInBytes: 18 });
+    expect(vault.log).toEqual(['GET /vault/N.md']);
+  });
 
-    let seenHeaders: Record<string, string> = {};
-    let seenBody = '';
-    pool.intercept({ path: '/vault/N.md', method: 'PATCH' }).reply((opts) => {
-      seenHeaders = (opts.headers as Record<string, string>) ?? {};
-      seenBody = String(opts.body ?? '');
-      return { statusCode: 200, data: '' };
-    });
-    pool
-      .intercept({ path: '/vault/N.md', method: 'GET' })
-      .reply(200, noteJson('body', { priority: 9 }), {
-        headers: { 'content-type': 'application/json' },
-      });
-
-    const out = await obsidianManageFrontmatter.handler(
-      obsidianManageFrontmatter.input.parse({
-        operation: 'set',
-        target: { type: 'path', path: 'N.md' },
-        key: 'priority',
-        value: 9,
-      }),
-      createMockContext({ errors: obsidianManageFrontmatter.errors }),
-    );
-
-    expect(seenHeaders.operation ?? seenHeaders.Operation).toBe('replace');
-    expect(seenHeaders['target-type'] ?? seenHeaders['Target-Type']).toBe('frontmatter');
-    expect(seenHeaders['content-type'] ?? seenHeaders['Content-Type']).toBe('application/json');
-    expect(seenBody).toBe('9');
-    if (out.result.operation !== 'set') throw new Error('expected set branch');
-    expect(out.result.frontmatter).toEqual({ priority: 9 });
-    expect(out.result.previousSizeInBytes).toBe(50);
-    /** Post-state read from the post-PATCH GET — currentSize derives from
-     * Buffer.byteLength of the upstream-returned body. */
-    expect(out.result.currentSizeInBytes).toBe(Buffer.byteLength('body', 'utf8'));
+  it('adds a property to a Markdown file outside .md, and refuses a file that takes none', async () => {
+    const vault = installNoteVault({ 'page.mdx': '# Hi\n', 'b.canvas': '{}' });
+    const added = await call({ operation: 'set', key: 'k', value: 1 }, 'page.mdx');
+    expect(resultOf(added).frontmatter).toEqual({ k: 1 });
+    expect(vault.text('page.mdx')).toBe('---\nk: 1\n---\n# Hi\n');
+    const refused = await call({ operation: 'set', key: 'k', value: 1 }, 'b.canvas');
+    expect(errorOf(refused)).toMatchObject({ data: { reason: 'not_markdown' } });
   });
 
   it('throws value_required (ValidationError) when value is missing for set', async () => {
@@ -393,7 +355,7 @@ describe('obsidian_manage_frontmatter / delete refuses an unsafe frontmatter blo
       res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
     );
     expect(text).toContain(error.message);
-    expect(text).toContain('not safely editable');
+    expect(text).toContain("Cannot delete the property 'a' in N.md: Missing closing");
     expect(text).toContain(declaredRecovery('frontmatter_invalid'));
     expect(puts).toBe(0);
   });
@@ -499,41 +461,343 @@ describe('obsidian_manage_frontmatter delete writes to the note its read resolve
   });
 });
 
-describe('obsidian_manage_frontmatter / set frontmatter_invalid on HTTP 400 errorCode 40005 (#195)', () => {
-  it('surfaces frontmatter_invalid with widened declared recovery on both wire surfaces', async () => {
-    const pool = harness.current().pool;
-    pool
-      .intercept({ path: '/vault/BrokenYaml.md', method: 'HEAD' })
-      .reply(200, '', { headers: { 'content-length': '40' } });
-    servePluginVersion(pool, '5.6.0');
-    pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
-      errorCode: 40005,
-      message: 'Document frontmatter could not be parsed.',
-    });
+/**
+ * YAML that Obsidian reads no property from. `status` is plainly there, so a
+ * read that answered "absent" would be a guess.
+ */
+const UNREADABLE: Array<[string, string]> = [
+  ['an unquoted colon', 'status: draft\ntitle: Report: Q3 [final'],
+  ['an alias with no anchor', 'status: ok\nnote: *important*'],
+  ['a duplicate key', 'status: 1\nstatus: 2'],
+];
 
-    const res = await runToolContract(obsidianManageFrontmatter, {
-      operation: 'set',
-      target: { type: 'path', path: 'BrokenYaml.md' },
-      key: 'status',
-      value: 'at-risk',
-    });
+describe('obsidian_manage_frontmatter / a block whose YAML is broken', () => {
+  const operations: Array<Parameters<typeof call>[0]> = [
+    { operation: 'get', key: 'status' },
+    { operation: 'get', key: 'nowhere' },
+    { operation: 'set', key: 'other', value: 1 },
+    { operation: 'delete', key: 'status' },
+    { operation: 'rename', key: 'status', newKey: 'state' },
+  ];
 
-    expect(res.isError).toBe(true);
+  it.each(
+    UNREADABLE.flatMap(([label, yaml]) =>
+      operations.map((op) => [label, `${op.operation} ${op.key}`, yaml, op] as const),
+    ),
+  )('fails frontmatter_invalid on %s, for %s', async (_label, _op, yaml, op) => {
+    const note = `---\n${yaml}\n---\nBody\n`;
+    const vault = installNoteVault({ 'N.md': note });
+    const res = await call(op);
+    const error = errorOf(res) as { code: number; message: string; data: unknown };
     const hint = declaredRecovery('frontmatter_invalid');
-    const { error } = res.structuredContent as {
-      error: { code: number; message: string; data: Record<string, unknown> };
-    };
     expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(error.data).toMatchObject({
-      path: 'BrokenYaml.md',
-      reason: 'frontmatter_invalid',
-      recovery: { hint },
+    expect(error.data).toEqual({ path: 'N.md', reason: 'frontmatter_invalid', recovery: { hint } });
+    expect(markdownText(textOf(res))).toContain(hint);
+    expect(vault.text('N.md')).toBe(note);
+  });
+
+  it.each([
+    ['no block', 'Body\n'],
+    ['an empty block', '---\n---\nBody\n'],
+    ['only comments', '---\n# status: x\n---\nBody\n'],
+    ['prose between two rules', '---\n**Bold** text\n---\nBody\n'],
+    ['a list between two rules', '---\n- a\n- b\n---\nBody\n'],
+    ['a block that never closes', '---\nstatus: [x\nBody\n'],
+  ])('answers exists: false, with no notice, on %s', async (_label, note) => {
+    installNoteVault({ 'N.md': note });
+    const res = await call({ operation: 'get', key: 'status' });
+    expect(res.structuredContent).toEqual({
+      result: { operation: 'get', path: 'N.md', key: 'status', exists: false, value: null },
     });
-    const text = markdownText(
-      res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+  });
+});
+
+describe('obsidian_manage_frontmatter / files Obsidian reads no properties from', () => {
+  it('reads and deletes the properties of a Markdown file outside .md', async () => {
+    installNoteVault({ 'page.mdx': '---\nstatus: draft\nn: 2\n---\n' });
+    const got = await call({ operation: 'get', key: 'status' }, 'page.mdx');
+    expect(resultOf(got)).toMatchObject({ exists: true, value: 'draft' });
+    const deleted = await call({ operation: 'delete', key: 'status' }, 'page.mdx');
+    expect(resultOf(deleted).frontmatter).toEqual({ n: 2 });
+  });
+
+  it('says so when that file’s YAML is broken', async () => {
+    installNoteVault({ 'page.mdx': '---\nstatus: a: b\n---\n' });
+    const res = await call({ operation: 'get', key: 'status' }, 'page.mdx');
+    expect(errorOf(res)).toMatchObject({ data: { reason: 'frontmatter_invalid' } });
+  });
+});
+
+describe('obsidian_manage_frontmatter / rename', () => {
+  const NOTE = '---\n# dates\n"due": 2026-06-29 # ask Ann\ntags: [x, 007]\n---\nbody\n';
+
+  it('changes the key text and nothing else, and reports both names on both surfaces', async () => {
+    const vault = installNoteVault({ 'N.md': NOTE });
+    const res = await call({ operation: 'rename', key: 'due', newKey: 'deadline' });
+    expect(vault.text('N.md')).toBe(NOTE.replace('"due"', 'deadline'));
+    expect(res.structuredContent).toEqual({
+      result: {
+        operation: 'rename',
+        path: 'N.md',
+        key: 'due',
+        newKey: 'deadline',
+        frontmatter: { deadline: '2026-06-29', tags: ['x', 7] },
+        previousSizeInBytes: 64,
+        currentSizeInBytes: 67,
+      },
+    });
+    expect(textOf(res)).toBe(
+      [
+        '**Frontmatter rename `due` → `deadline` in N.md**',
+        '*Size:* 64 → 67 bytes',
+        '',
+        '**Frontmatter (2 keys after change)**',
+        '- `deadline`: 2026-06-29',
+        '- `tags`: `["x",7]`',
+      ].join('\n'),
     );
-    expect(text).toContain(hint);
-    expect(text).not.toContain('retry the delete');
-    expect(text).not.toContain('Document frontmatter could not be parsed.');
+  });
+
+  it('writes nothing when the names are equal', async () => {
+    const vault = installNoteVault({ 'N.md': NOTE });
+    const res = await call({ operation: 'rename', key: 'due', newKey: 'due' });
+    expect(resultOf(res)).toMatchObject({ previousSizeInBytes: 64, currentSizeInBytes: 64 });
+    expect(vault.log).toEqual(['GET /vault/N.md']);
+  });
+
+  it.each([
+    ['no newKey', undefined],
+    ['a blank newKey', '  '],
+  ])('fails new_key_required with %s, before any request', async (_label, newKey) => {
+    const vault = installNoteVault({ 'N.md': NOTE });
+    const res = await call({ operation: 'rename', key: 'due', newKey });
+    expect(errorOf(res)).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'new_key_required',
+        recovery: { hint: declaredRecovery('new_key_required') },
+      },
+    });
+    expect(vault.log).toEqual([]);
+  });
+
+  it.each([
+    [
+      'key_missing, when neither name is there',
+      'due_date',
+      'deadline',
+      JsonRpcErrorCode.NotFound,
+      'has no property named `due_date`.',
+    ],
+    [
+      'key_missing, naming newKey when it is already there',
+      'gone',
+      'tags',
+      JsonRpcErrorCode.NotFound,
+      'has no property named `gone`, but it has `tags`, so the rename may already have been applied.',
+    ],
+    [
+      'key_missing, naming another spelling of key',
+      'DUE',
+      'deadline',
+      JsonRpcErrorCode.NotFound,
+      "has no property named `DUE`. It has 'due', which differs only in letter case.",
+    ],
+    [
+      'key_exists, when both names are there',
+      'due',
+      'tags',
+      JsonRpcErrorCode.Conflict,
+      'already has a property named `tags`.',
+    ],
+  ])('fails %s, and writes nothing', async (label, key, newKey, code, message) => {
+    const vault = installNoteVault({ 'N.md': NOTE });
+    const res = await call({ operation: 'rename', key, newKey });
+    const reason = label.split(',')[0] as string;
+    const error = errorOf(res) as { code: number; message: string; data: unknown };
+    expect(error.code).toBe(code);
+    expect(error.data).toEqual({
+      path: 'N.md',
+      reason,
+      recovery: { hint: declaredRecovery(reason) },
+    });
+    expect(error.message).toContain(message);
+    // The names come through content[] as code, so none carries an escape into the next call.
+    expect(textOf(res)).toContain(`\`${key}\``);
+    expect(vault.log).toEqual(['GET /vault/N.md']);
+  });
+
+  it('names the new spelling once when a rename of letter case alone is repeated', async () => {
+    installNoteVault({ 'N.md': '---\nstatus: a\n---\n' });
+    const res = await call({ operation: 'rename', key: 'Status', newKey: 'status' });
+    const { message } = errorOf(res) as { message: string };
+    expect(message).toContain('so the rename may already have been applied.');
+    expect(message).not.toContain('differs only in letter case');
+  });
+
+  it.each(['get', 'set', 'delete'] as const)('leaves newKey out of %s', async (operation) => {
+    installNoteVault({ 'N.md': NOTE });
+    const res = await call({ operation, key: 'due', value: 1, newKey: 'ignored' });
+    expect(resultOf(res)).not.toHaveProperty('newKey');
+    expect(res.isError).toBeFalsy();
+  });
+});
+
+describe('obsidian_manage_frontmatter / a name that differs only in letter case', () => {
+  const noticeOf = (res: ContractResult) =>
+    (res.structuredContent as { notice?: string }).notice ?? null;
+  const TWO = '---\nstatus: a\nSTATUS: b\n---\n';
+  const ONE = '---\nstatus: a\ndue: 1\n---\n';
+  const separate = (key: string, others: string) =>
+    `The note also has ${others} only in letter case. Names match exactly, so \`${key}\` is a separate property. If one was meant, delete the other with \`obsidian_manage_frontmatter\`.`;
+
+  it.each<[string, string, Parameters<typeof call>[0], string]>([
+    [
+      'get, naming every spelling in note order',
+      TWO,
+      { operation: 'get', key: 'Status' },
+      'The note has no property named `Status`, but it has `status` and `STATUS`, which differ only in letter case. Names match exactly, so send one as it is spelled there.',
+    ],
+    [
+      'set, once the property is added',
+      ONE,
+      { operation: 'set', key: 'Status', value: 'x' },
+      separate('Status', '`status`, which differs'),
+    ],
+    [
+      'delete, which removes nothing',
+      ONE,
+      { operation: 'delete', key: 'STATUS' },
+      'Nothing was deleted. The note has no property named `STATUS`, but it has `status`, which differs only in letter case. Names match exactly, so send one as it is spelled there.',
+    ],
+    [
+      'rename, about the new name',
+      ONE,
+      { operation: 'rename', key: 'due', newKey: 'Status' },
+      separate('Status', '`status`, which differs'),
+    ],
+  ])('is noted by %s', async (_label, note, op, notice) => {
+    installNoteVault({ 'N.md': note });
+    const res = await call(op);
+    expect(res.isError).toBeFalsy();
+    expect(noticeOf(res)).toBe(notice);
+    expect(textOf(res)).toContain(notice);
+  });
+
+  it.each<[string, string, Parameters<typeof call>[0]]>([
+    ['get of the exact name beside another', TWO, { operation: 'get', key: 'status' }],
+    ['get of a name with no other spelling', TWO, { operation: 'get', key: 'state' }],
+    [
+      'get of a name whose accent is written another way',
+      '---\n"\u00e9t\u00e9": 1\n---\n',
+      { operation: 'get', key: 'e\u0301te\u0301' },
+    ],
+    ['set of a property that exists', TWO, { operation: 'set', key: 'status', value: 'x' }],
+    ['delete of a property that exists', TWO, { operation: 'delete', key: 'STATUS' }],
+    ['delete of a name with no other spelling', TWO, { operation: 'delete', key: 'state' }],
+    [
+      'a rename that only changes letter case',
+      ONE,
+      { operation: 'rename', key: 'status', newKey: 'Status' },
+    ],
+  ])('is not claimed by %s', async (_label, note, op) => {
+    installNoteVault({ 'N.md': note });
+    const res = await call(op);
+    expect(res.isError).toBeFalsy();
+    expect(noticeOf(res)).toBeNull();
+  });
+});
+
+describe.each(['5.6.0', '5.4.0'] as const)(
+  'obsidian_manage_frontmatter / calls sharing a note — plugin %s',
+  (plugin) => {
+    const target = { type: 'path', path: 'N.md' } as const;
+
+    it('three deletes sent at once all land', async () => {
+      const vault = installNoteVault(
+        { 'N.md': '---\na: 1\nb: 2\nc: 3\nd: 4\n---\nbody\n' },
+        { plugin },
+      );
+      const results = await Promise.all(
+        ['a', 'b', 'c'].map((key) =>
+          runToolContract(obsidianManageFrontmatter, { target, operation: 'delete', key }),
+        ),
+      );
+      expect(results.map((r) => resultOf(r).frontmatter)).toEqual([
+        { b: 2, c: 3, d: 4 },
+        { c: 3, d: 4 },
+        { d: 4 },
+      ]);
+      expect(vault.text('N.md')).toBe('---\nd: 4\n---\nbody\n');
+    });
+
+    it('two sets sent at once report sizes that follow on from each other', async () => {
+      const vault = installNoteVault({ 'N.md': '---\nz: 0\n---\n' }, { plugin });
+      const results = await Promise.all(
+        ['a', 'b'].map((key) =>
+          runToolContract(obsidianManageFrontmatter, { target, operation: 'set', key, value: 1 }),
+        ),
+      );
+      expect(results.map(resultOf)).toMatchObject([
+        { previousSizeInBytes: 13, currentSizeInBytes: 18, frontmatter: { a: 1, z: 0 } },
+        { previousSizeInBytes: 18, currentSizeInBytes: 23, frontmatter: { a: 1, b: 1, z: 0 } },
+      ]);
+      expect(vault.text('N.md')).toBe('---\nz: 0\na: 1\nb: 1\n---\n');
+    });
+  },
+);
+
+describe('obsidian_manage_frontmatter / delete on a note another program changes', () => {
+  const del = () =>
+    runToolContract(obsidianManageFrontmatter, {
+      target: { type: 'path', path: 'N.md' },
+      operation: 'delete',
+      key: 'a',
+    });
+
+  it('reports the frontmatter and sizes of the note it wrote, the outside change included', async () => {
+    const vault = installNoteVault({ 'N.md': '---\na: 1\nb: 2\n---\n' });
+    vault.outside('N.md', '---\na: 1\nb: 2\nnew: 3\n---\n', { seen: false });
+    const res = await del();
+    expect(vault.text('N.md')).toBe('---\nb: 2\nnew: 3\n---\n');
+    expect(resultOf(res)).toMatchObject({
+      frontmatter: { b: 2, new: 3 },
+      previousSizeInBytes: 25,
+      currentSizeInBytes: 20,
+    });
+  });
+
+  it('writes nothing when the change already dropped the key', async () => {
+    const vault = installNoteVault({ 'N.md': '---\na: 1\nb: 2\n---\n' });
+    vault.before = ({ method }) => {
+      if (method === 'PUT') vault.outside('N.md', '---\nb: 9\n---\n');
+    };
+    const res = await del();
+    expect(resultOf(res)).toMatchObject({
+      frontmatter: { b: 9 },
+      previousSizeInBytes: 13,
+      currentSizeInBytes: 13,
+    });
+    expect(vault.text('N.md')).toBe('---\nb: 9\n---\n');
+  });
+
+  it('fails conflict with its declared recovery when the note keeps changing', async () => {
+    const vault = installNoteVault({ 'N.md': '---\na: 0\n---\n' });
+    let n = 0;
+    vault.before = ({ method }) => {
+      if (method === 'PUT') vault.outside('N.md', `---\na: ${++n}\n---\n`);
+    };
+    const res = await del();
+    expect(errorOf(res)).toMatchObject({
+      code: JsonRpcErrorCode.Conflict,
+      data: { reason: 'conflict', recovery: { hint: declaredRecovery('conflict') } },
+    });
+    expect(vault.text('N.md')).toBe('---\na: 4\n---\n');
+  });
+});
+
+describe('obsidian_manage_frontmatter / not_text', () => {
+  it('has a recovery for a file obsidian_open_in_ui refuses', () => {
+    expect(declaredRecovery('not_text')).toContain('if that fails with `unopenable_path`');
   });
 });
