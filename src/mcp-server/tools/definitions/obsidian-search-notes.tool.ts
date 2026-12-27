@@ -18,8 +18,10 @@ import {
   markdown,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getObsidianService, type ObsidianService } from '@/services/obsidian/obsidian-service.js';
+import { simpleSearchTokens } from '@/services/obsidian/simple-search.js';
 import { composeNotices, invalidCursorError, limitSchema, resolveLimit } from './_shared/limit.js';
 import { inlineCode } from './_shared/markdown.js';
+import { hasTraversalSegment } from './_shared/note-path.js';
 
 const DEFAULT_SEARCH_LIMIT = 50;
 const MAX_SEARCH_LIMIT = 500;
@@ -205,7 +207,7 @@ export function buildSearchNotesTool({
       .record(z.string(), z.unknown())
       .optional()
       .describe(
-        'JSONLogic tree. Required for `jsonlogic` mode and ignored in every other (use `query` instead — this field must be an object, so passing a string here is rejected). `glob` and `regexp` take `[PATTERN, VALUE]` — pattern first: `{"glob": ["Projects/*.md", {"var": "path"}]}`. Backlinks ("what links here") have no dedicated tool; find them this way: `{"regexp": ["\\\\[\\\\[Target Note(\\\\\\\\?\\\\||#|\\\\]\\\\])", {"var": "content"}]}` finds every readable note whose body wikilinks or embeds `Target Note`, in plain, aliased (`|`, or the table-safe `\\|`), or section form. `obsidian_get_note` with `includeLinks: true` covers the outgoing direction.',
+        'JSONLogic tree. Required for `jsonlogic` mode and ignored in every other (use `query` instead — this field must be an object, so passing a string here is rejected). `glob` and `regexp` take `[PATTERN, VALUE]` — pattern first: `{"glob": ["Projects/*.md", {"var": "path"}]}`. A note whose frontmatter isn\'t valid YAML is searched as if it had no properties. For the links into and out of one note, call `obsidian_get_note` with `format: "full"` and `includeLinks: true` instead.',
       ),
     contextLength: z
       .number()
@@ -219,7 +221,7 @@ export function buildSearchNotesTool({
       .string()
       .optional()
       .describe(
-        'Filter returned filenames by prefix (text mode only, applied after matching — does not narrow the search itself).',
+        'Return only files whose vault path starts with this (text mode only, applied after matching — does not narrow the search itself). Letter case, a leading slash, and `\\` for `/` make no difference. End it with a slash to stay in one folder: `Projects/` leaves out `Projects-old/`.',
       ),
     maxMatchesPerHit: z
       .number()
@@ -342,9 +344,16 @@ export function buildSearchNotesTool({
       recovery: 'Drop pathPrefix or switch mode to text for prefix filtering.',
     },
     {
+      reason: 'path_traversal',
+      code: JsonRpcErrorCode.ValidationError,
+      when: '`pathPrefix` contains a `.` or `..` segment.',
+      recovery:
+        'Write `pathPrefix` from the vault root with no `.` or `..` segments, e.g. `Projects/`, or omit it to search the whole vault.',
+    },
+    {
       reason: 'query_required',
       code: JsonRpcErrorCode.ValidationError,
-      when: '`query` is missing in a mode that requires it: every mode but `jsonlogic`.',
+      when: '`query` is missing or blank in a mode that requires it: every mode but `jsonlogic`.',
       recovery: omnisearchOffered
         ? 'Pass `query` — space-separated tokens, all required, for text mode, or BM25 query syntax (quoted phrases, `-exclusion`, `path:` / `ext:` filters) for omnisearch.'
         : 'Pass `query` as space-separated tokens, all of which a note must contain.',
@@ -394,7 +403,7 @@ export function buildSearchNotesTool({
       code: JsonRpcErrorCode.ValidationError,
       when: 'With OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS set, the JSONLogic tree names `links`, `backlinks`, or `unresolvedLinks` by a fixed `var`, `missing`, or `missing_some` key. Scoped searches leave these fields out, since Obsidian resolves each link across the whole vault, notes outside the scope included; a computed key reads them as null.',
       recovery:
-        'Find backlinks by body text: `{"regexp": ["\\\\[\\\\[Target Note(\\\\\\\\?\\\\||#|\\\\]\\\\])", {"var": "content"}]}` matches every readable note that wikilinks or embeds `Target Note`. For a note\'s outgoing links, call `obsidian_get_note` with `includeLinks: true`.',
+        'Find backlinks by body text: `{"regexp": ["\\\\[\\\\[([^[\\\\]|#\\\\n]*/)?Target Note(\\\\.md)?(\\\\\\\\?\\\\||#|\\\\]\\\\])", {"var": "content"}]}` matches every readable note that wikilinks or embeds a note named `Target Note` in any folder. It is case-sensitive and does not see Markdown links such as `[text](Target%20Note.md)`. Escape regex characters in the name: `C++` becomes `C\\\\+\\\\+`, written for JSON. For a note\'s outgoing links, call `obsidian_get_note` with `format: "full"` and `includeLinks: true`.',
     },
     {
       reason: 'note_too_deep',
@@ -446,10 +455,12 @@ export function buildSearchNotesTool({
         });
       }
 
-      if (input.mode === 'text' && !input.query) {
-        throw ctx.fail('query_required', '`query` is required for text mode.', {
-          mode: input.mode,
-        });
+      if (input.mode === 'text' && simpleSearchTokens(input.query ?? '').length === 0) {
+        throw ctx.fail(
+          'query_required',
+          '`query` must hold at least one token to search for in text mode; it is missing, empty, or only spaces.',
+          { mode: input.mode },
+        );
       }
       if (input.mode === 'jsonlogic' && !input.logic) {
         throw ctx.fail(
@@ -458,10 +469,19 @@ export function buildSearchNotesTool({
           { mode: input.mode },
         );
       }
-      if (input.mode === 'omnisearch' && !input.query) {
-        throw ctx.fail('query_required', '`query` is required for omnisearch mode.', {
-          mode: input.mode,
-        });
+      if (input.mode === 'omnisearch' && !input.query?.trim()) {
+        throw ctx.fail(
+          'query_required',
+          '`query` must hold something to search for in omnisearch mode; it is missing or blank.',
+          { mode: input.mode },
+        );
+      }
+      if (input.pathPrefix && hasTraversalSegment(input.pathPrefix)) {
+        throw ctx.fail(
+          'path_traversal',
+          `\`pathPrefix\` cannot contain a \`.\` or \`..\` segment: '${input.pathPrefix}'`,
+          { pathPrefix: input.pathPrefix },
+        );
       }
 
       /** Decode and validate cursor once before any upstream call (omnisearch included). */
@@ -498,7 +518,7 @@ export function buildSearchNotesTool({
         const pageNotice = searchPageNotice(
           page.totalCount,
           offset,
-          `No matches for ${inlineCode(query)}${prefix ? ` under prefix ${inlineCode(prefix)}` : ''}. Try broader terms, a different mode, or check that the path/filter is correct.`,
+          emptyTextMessage(query, prefix, searched.outsidePrefix, offset),
         );
         const notice = composeNotices(clampNotice, pageNotice);
         if (notice) ctx.enrich.notice(notice);
@@ -684,6 +704,26 @@ function searchPageNotice(
     return `No hits on this page (offset ${offset} is at or past the ${totalCount} matching ${totalCount === 1 ? 'hit' : 'hits'}). Omit \`cursor\` to start from the first page.`;
   }
   return undefined;
+}
+
+/**
+ * What an empty text search says. When notes match outside `prefix`
+ * (`outsidePrefix` of them), the prefix is what emptied it, so the message
+ * gives their number and the way to them, which from a later page also means
+ * dropping the cursor.
+ */
+function emptyTextMessage(
+  query: string,
+  prefix: string | undefined,
+  outsidePrefix: number,
+  offset: number,
+): string {
+  const searched = `No matches for ${inlineCode(query)}${prefix ? ` under prefix ${inlineCode(prefix)}` : ''}`;
+  if (outsidePrefix === 0) {
+    return `${searched}. Try broader terms, a different mode, or check that the path/filter is correct.`;
+  }
+  const one = outsidePrefix === 1;
+  return `${searched}, but ${outsidePrefix} ${one ? 'note' : 'notes'} elsewhere ${one ? 'matches' : 'match'}. Drop \`pathPrefix\`${offset > 0 ? ' and `cursor`' : ''} to see ${one ? 'it' : 'them'}, or check the folder name with obsidian_list_notes.`;
 }
 
 /**

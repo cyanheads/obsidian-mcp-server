@@ -1,5 +1,5 @@
 /**
- * @fileoverview Handler tests for obsidian_search_notes across all four modes,
+ * @fileoverview Handler tests for obsidian_search_notes across all three modes,
  * including cursor pagination round-trips and the Omnisearch-conditional
  * branch built via `buildSearchNotesTool({ omnisearch: 'offered' })`.
  * @module tests/tools/obsidian-search-notes.test
@@ -28,6 +28,7 @@ import { SimpleSearch } from '@/services/obsidian/simple-search.js';
 import {
   contractErrorOf,
   deepNoteFetch,
+  expectLinearCost,
   jsonLogicVault,
   makeTestConfig,
   markdownText,
@@ -281,6 +282,319 @@ describe('obsidian_search_notes / text', () => {
     expect(hit?.matches).toHaveLength(1);
     expect(hit).not.toHaveProperty('truncated');
     expect(hit).not.toHaveProperty('totalMatches');
+  });
+});
+
+/** One call through the production envelope: the result, `structuredContent`, and the `content[]` text. */
+async function searchCall(
+  tool: ReturnType<typeof buildSearchNotesTool>,
+  input: Record<string, unknown>,
+) {
+  const res = await runToolContract(tool, input as z.input<typeof tool.input>);
+  const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+  return { res, structured: res.structuredContent as Record<string, unknown>, text };
+}
+
+/** The filenames on a successful page. */
+const filesOf = (structured: Record<string, unknown>) =>
+  (structured.result as { hits: Array<{ filename: string }> }).hits.map((h) => h.filename);
+
+/** Install an unscoped vault whose every text search hits `names`; returns the queries it was sent. */
+function serveTextHits(names: readonly string[], config: Partial<ServerConfig> = {}): string[] {
+  const queries: string[] = [];
+  setObsidianService(
+    new ObsidianService(makeTestConfig(config), async (url) => {
+      const u = new URL(url);
+      if (u.pathname !== '/search/simple/') throw new Error(`unexpected ${url}`);
+      queries.push(u.searchParams.get('query') ?? '');
+      return mockResponse(
+        JSON.stringify(
+          names.map((filename) => ({
+            filename,
+            score: 0,
+            matches: [{ context: 'x', match: { start: 0, end: 1 } }],
+          })),
+        ),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }),
+  );
+  return queries;
+}
+
+/**
+ * A query with nothing to search for fails before any request. `text` mode
+ * asks its own tokenizer, which splits on spaces alone, so a tab or a
+ * no-break space is a token there; `omnisearch` mode has no use for either.
+ */
+describe('obsidian_search_notes / a query with nothing to search for', () => {
+  afterEach(() => {
+    setObsidianService(undefined);
+  });
+
+  const declaredHint = (tool: ReturnType<typeof buildSearchNotesTool>) =>
+    tool.errors!.find((e) => e.reason === 'query_required')!.recovery;
+
+  describe.each([
+    ['unscoped', {}],
+    ['under OBSIDIAN_READ_PATHS', { readPaths: ['work'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)('text mode %s', (_label, config) => {
+    it.each([
+      [undefined, undefined],
+      ['', undefined],
+      [' ', undefined],
+      ['   ', undefined],
+      ['   ', encodeCursor({ offset: 1, limit: 1 })],
+    ])('refuses %j (cursor %j) with no request', async (query, cursor) => {
+      const vault = serveVault([{ path: 'Work/a.md', content: 'a   b' }], config);
+      expect(await contractErrorOf(obsidianSearchNotes, { mode: 'text', query, cursor })).toEqual({
+        code: JsonRpcErrorCode.ValidationError,
+        message:
+          '`query` must hold at least one token to search for in text mode; it is missing, empty, or only spaces.',
+        data: {
+          mode: 'text',
+          reason: 'query_required',
+          recovery: { hint: declaredHint(obsidianSearchNotes) },
+        },
+      });
+      expect(vault.requests).toEqual([]);
+    });
+  });
+
+  it.each(['\t', '\n', '\u00a0', '\u200b', ' \t '])(
+    'searches for %j in text mode, as a character a note can hold',
+    async (query) => {
+      const queries = serveTextHits(['a.md']);
+      const { res, structured } = await searchCall(obsidianSearchNotes, { mode: 'text', query });
+      expect(res.isError).toBeFalsy();
+      expect(filesOf(structured)).toEqual(['a.md']);
+      expect(queries).toEqual([query]);
+
+      serveVault(
+        [
+          { path: 'Work/has.md', content: `a${query}b` },
+          { path: 'Work/plain.md', content: 'a b' },
+        ],
+        { readPaths: ['work'] },
+      );
+      const scoped = await searchCall(obsidianSearchNotes, { mode: 'text', query });
+      // A line feed matches every note: Obsidian searches the basename, two line feeds, then the body.
+      expect(filesOf(scoped.structured).sort()).toEqual(
+        query === '\n' ? ['Work/has.md', 'Work/plain.md'] : ['Work/has.md'],
+      );
+    },
+  );
+
+  it('ignores spaces around a query that has a token', async () => {
+    serveVault(
+      [
+        { path: 'Work/a.md', content: 'the kickoff call' },
+        { path: 'Work/b.md', content: 'the call' },
+      ],
+      { readPaths: ['work'] },
+    );
+    const bare = await searchCall(obsidianSearchNotes, { mode: 'text', query: 'kickoff' });
+    const padded = await searchCall(obsidianSearchNotes, { mode: 'text', query: '  kickoff  ' });
+    expect(filesOf(bare.structured)).toEqual(['Work/a.md']);
+    expect(padded.structured.result).toEqual(bare.structured.result);
+  });
+
+  it.each([undefined, '', '   ', '\t', '\u00a0', ' \n\t'])(
+    'refuses %j in omnisearch mode with no request',
+    async (query) => {
+      const { queries, structured, text } = await omnisearchCall(query as string, ['a.md']);
+      expect(structured.error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message:
+          '`query` must hold something to search for in omnisearch mode; it is missing or blank.',
+        data: { reason: 'query_required', recovery: { hint: declaredHint(omnisearchTool) } },
+      });
+      expect(markdownText(text)).toContain('(reason query_required');
+      expect(queries).toEqual([]);
+    },
+  );
+
+  it('sends a padded omnisearch query as written', async () => {
+    const { queries, res } = await omnisearchCall('  kickoff ', ['a.md']);
+    expect(res.isError).toBeFalsy();
+    expect(queries).toEqual(['  kickoff ']);
+  });
+
+  it('ignores `query` in jsonlogic mode, blank or not', async () => {
+    serveVault([{ path: 'a.md' }], {});
+    for (const query of ['   ', 'x']) {
+      const { structured } = await searchCall(obsidianSearchNotes, {
+        mode: 'jsonlogic',
+        logic: { var: 'path' },
+        query,
+      });
+      expect(filesOf(structured)).toEqual(['a.md']);
+    }
+  });
+});
+
+/** `pathPrefix` at the tool: the comparison itself is pinned at `pageText`. */
+describe('obsidian_search_notes / pathPrefix', () => {
+  afterEach(() => {
+    setObsidianService(undefined);
+  });
+
+  const NAMES = ['Projects/Plan.md', 'Projects-old/Plan.md', 'Inbox/a.md'];
+  const textCall = (input: Record<string, unknown>) =>
+    searchCall(obsidianSearchNotes, { mode: 'text', query: 'kickoff', ...input });
+
+  it.each(['/Projects/', 'projects\\'])('finds the folder written %j', async (pathPrefix) => {
+    serveTextHits(NAMES);
+    const { structured, text } = await textCall({ pathPrefix });
+    expect(structured.result).toMatchObject({ totalCount: 1 });
+    expect(filesOf(structured)).toEqual(['Projects/Plan.md']);
+    expect(structured).not.toHaveProperty('notice');
+    expect(text).toContain('### Projects/Plan.md');
+  });
+
+  it.each(['/', '\\', ''])('returns the whole search for %j', async (pathPrefix) => {
+    serveTextHits(NAMES);
+    const all = await textCall({});
+    const rooted = await textCall({ pathPrefix });
+    expect(filesOf(all.structured)).toEqual(NAMES);
+    expect(rooted.structured).toEqual(all.structured);
+  });
+
+  it.each(['.', '..', './Projects/', 'Projects/..', 'a/./b', '..\\Projects'])(
+    'fails %j with path_traversal and no request',
+    async (pathPrefix) => {
+      const declared = obsidianSearchNotes.errors!.find((e) => e.reason === 'path_traversal')!;
+      for (const config of [{}, { readPaths: ['projects'] }]) {
+        const vault = serveVault([{ path: 'Projects/Plan.md', content: 'kickoff' }], config);
+        const { structured, text } = await textCall({ pathPrefix });
+        expect(structured.error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { pathPrefix, reason: 'path_traversal', recovery: { hint: declared.recovery } },
+        });
+        expect(markdownText(text)).toContain('(reason path_traversal');
+        expect(vault.requests).toEqual([]);
+      }
+    },
+  );
+
+  it.each(['...', 'v1.', '.obsidian/'])(
+    'searches under %j, which has no dot segment',
+    async (p) => {
+      const queries = serveTextHits(NAMES);
+      expect((await textCall({ pathPrefix: p })).res.isError).toBeFalsy();
+      expect(queries).toEqual(['kickoff']);
+    },
+  );
+
+  it.each(['../x', 'Projects/'])('refuses %j outside text mode as a mode error', async (p) => {
+    for (const [tool, input] of [
+      [obsidianSearchNotes, { mode: 'jsonlogic', logic: { var: 'path' } }],
+      [omnisearchTool, { mode: 'omnisearch', query: '   ' }],
+    ] as const) {
+      const { structured } = await searchCall(tool, { ...input, pathPrefix: p });
+      expect(structured.error).toMatchObject({ data: { reason: 'path_prefix_invalid_mode' } });
+    }
+  });
+
+  it.each([
+    [
+      3,
+      'No matches for `kickoff` under prefix `Nope/`, but 3 notes elsewhere match. Drop `pathPrefix` to see them, or check the folder name with obsidian_list_notes.',
+    ],
+    [
+      1,
+      'No matches for `kickoff` under prefix `Nope/`, but 1 note elsewhere matches. Drop `pathPrefix` to see it, or check the folder name with obsidian_list_notes.',
+    ],
+    [
+      0,
+      'No matches for `kickoff` under prefix `Nope/`. Try broader terms, a different mode, or check that the path/filter is correct.',
+    ],
+  ])('says how many notes match outside an empty prefix: %i', async (count, notice) => {
+    serveTextHits(NAMES.slice(0, count));
+    const { structured, text } = await textCall({ pathPrefix: 'Nope/' });
+    expect(structured).toEqual({
+      result: { mode: 'text', hits: [], totalCount: 0, limit: 50 },
+      effectiveQuery: 'kickoff',
+      notice,
+    });
+    expect(text).toContain(notice);
+  });
+
+  it('joins the count to the clamp notice, and drops `cursor` too when one was sent', async () => {
+    serveTextHits(NAMES);
+    const { structured, text } = await textCall({
+      pathPrefix: 'Nope/',
+      limit: 750,
+      cursor: encodeCursor({ offset: 5, limit: 5 }),
+    });
+    expect(structured.notice).toMatch(/750/);
+    expect(structured.notice).toContain(
+      'but 3 notes elsewhere match. Drop `pathPrefix` and `cursor` to see them,',
+    );
+    expect(text).toContain(structured.notice);
+    serveTextHits(NAMES);
+    const followed = await textCall({ limit: 750 });
+    expect(filesOf(followed.structured)).toEqual(NAMES);
+  });
+
+  it.each([
+    ['OBSIDIAN_READ_PATHS', { readPaths: ['work', 'inbox'] }],
+    ['OBSIDIAN_DENY_PATHS', { denyPaths: ['private'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)(
+    'answers alike for a denied folder and one that does not exist under %s',
+    async (_label, config) => {
+      serveVault(
+        [
+          { path: 'Work/a.md', content: 'kickoff' },
+          { path: 'Inbox/b.md', content: 'kickoff' },
+          { path: 'Private/c.md', content: 'kickoff' },
+        ],
+        config,
+      );
+      const denied = await textCall({ pathPrefix: 'Private/' });
+      const absent = await textCall({ pathPrefix: 'Phantom/' });
+      expect(denied.structured.notice).toContain('but 2 notes elsewhere match.');
+      expect(JSON.stringify(denied.structured).replaceAll('Private/', 'Phantom/')).toBe(
+        JSON.stringify(absent.structured),
+      );
+      expect(denied.text.replaceAll('Private/', 'Phantom/')).toBe(absent.text);
+      // The count is the one the same search gives without the prefix.
+      expect((await textCall({})).structured.result).toMatchObject({ totalCount: 2 });
+    },
+  );
+
+  it.each([
+    ['unscoped', {}],
+    ['under a read scope', { readPaths: ['projects', 'inbox'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)(
+    'pages on under another spelling of the prefix, %s',
+    async (label, config) => {
+      const files = Array.from({ length: 5 }, (_, i) => `Projects/n${i}.md`);
+      const notes = [...files, 'Inbox/a.md'];
+      if (label === 'unscoped') serveTextHits(notes);
+      else
+        serveVault(
+          notes.map((path) => ({ path, content: 'kickoff' })),
+          config,
+        );
+      const first = await textCall({ pathPrefix: 'Projects/', limit: 2 });
+      const { nextCursor } = first.structured.result as { nextCursor: string };
+      const rest = await textCall({ pathPrefix: '/PROJECTS\\\\', limit: 9, cursor: nextCursor });
+      expect([...filesOf(first.structured), ...filesOf(rest.structured)]).toEqual(files);
+      // A position with a walk this process never stored, as one issued before a restart holds.
+      const stale = Buffer.from(
+        '{"offset":2,"limit":2,"walk":"5f0c8b1e-6f0a-4e0e-9a51-0d5b6a3f7c11"}',
+      ).toString('base64url');
+      const resumed = await textCall({ pathPrefix: 'projects', cursor: stale });
+      expect(filesOf(resumed.structured)).toEqual(files.slice(2, 4));
+    },
+  );
+
+  it('describes the forms it accepts and the filter it is', () => {
+    const description = obsidianSearchNotes.input.shape.pathPrefix.description ?? '';
+    expect(description).toContain('does not narrow the search itself');
+    expect(description).toMatch(/letter case/i);
+    expect(description).toContain('`Projects/` leaves out `Projects-old/`');
   });
 });
 
@@ -1192,6 +1506,16 @@ async function jsonLogicCall(logic: Record<string, unknown>, cursor?: string) {
   return { res, structured: res.structuredContent as Record<string, unknown>, text };
 }
 
+/** The backlink query the `link_fields_unavailable` recovery prints, as its JSON text. */
+function backlinkRecipe(): string {
+  const { recovery } = obsidianSearchNotes.errors!.find(
+    (e) => e.reason === 'link_fields_unavailable',
+  )!;
+  const recipe = /`(\{"regexp": \[.*?\]\})`/.exec(recovery)?.[1];
+  if (!recipe) throw new Error(`no backlink recipe in: ${recovery}`);
+  return recipe;
+}
+
 /** The position a page cursor carries. */
 const decodeCursor = (cursor: string): unknown =>
   JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
@@ -1257,20 +1581,29 @@ describe('obsidian_search_notes / jsonlogic under OBSIDIAN_READ_PATHS', () => {
     },
   );
 
-  it('gives the link_fields_unavailable recovery the backlinks recipe the `logic` field documents', () => {
-    const recipeOf = (text: string) => {
-      const recipe = /`(\{"regexp": \[.*?\]\})`/.exec(text)?.[1];
-      if (!recipe) throw new Error(`no backlinks recipe in: ${text}`);
-      return (JSON.parse(recipe) as { regexp: [string, unknown] }).regexp;
-    };
-    const declared = obsidianSearchNotes.errors!.find(
-      (e) => e.reason === 'link_fields_unavailable',
-    )!;
-    expect(recipeOf(declared.recovery)).toEqual(
-      recipeOf(obsidianSearchNotes.input.shape.logic.description ?? ''),
-    );
-    expect(declared.recovery).toContain('`obsidian_get_note` with `includeLinks: true`');
-  });
+  it.each([
+    ['OBSIDIAN_READ_PATHS', { readPaths: ['work'] }],
+    ['OBSIDIAN_DENY_PATHS', { denyPaths: ['private'] }],
+  ] as Array<[string, Partial<ServerConfig>]>)(
+    'finds the readable notes that link a note by the backlink recipe as printed, under %s',
+    async (_label, config) => {
+      serveVault(
+        [
+          { path: 'Work/plain.md', content: 'see [[Target Note]]' },
+          { path: 'Work/folder.md', content: '| [[Sub/Target Note\\|a]] |' },
+          { path: 'Work/other.md', content: '[[My Target Note]] [t](Target%20Note.md)' },
+          { path: 'Private/p.md', content: '[[Target Note]]' },
+        ],
+        config,
+      );
+      const { structured, text } = await search(JSON.parse(backlinkRecipe()));
+      expect(hitsOf(structured).map((h) => h.filename)).toEqual([
+        'Work/plain.md',
+        'Work/folder.md',
+      ]);
+      expect(text).not.toMatch(/private/i);
+    },
+  );
 
   it('hands back the whole note context with no out-of-scope path and no link field in it', async () => {
     serve();
@@ -2085,40 +2418,106 @@ describe('obsidian_search_notes / jsonlogic operator-order guidance', () => {
     expect(modeDescription).toMatch(/\[PATTERN, VALUE\]/);
   });
 
-  it('documents a backlinks example on the `logic` field', () => {
+  it('points the `logic` field to obsidian_get_note for the links of one note', () => {
     const logicDescription = obsidianSearchNotes.input.shape.logic.description ?? '';
-    expect(logicDescription).toMatch(/backlink/i);
-    // The wikilink-opening pattern must sit in the PATTERN slot, with
-    // `content` as the VALUE it is tested against.
-    expect(logicDescription).toMatch(/"regexp"\s*:\s*\[\s*"/);
-    expect(logicDescription).toMatch(/\{\s*"var"\s*:\s*"content"\s*\}\s*\]/);
+    expect(logicDescription).toContain(
+      'For the links into and out of one note, call `obsidian_get_note` with `format: "full"` and `includeLinks: true`',
+    );
+    expect(logicDescription).not.toContain('"regexp"');
+    expect(logicDescription).not.toContain('Target Note');
+  });
+
+  it('says on the `logic` field how a note with unparseable frontmatter is searched', () => {
+    expect(obsidianSearchNotes.input.shape.logic.description).toContain(
+      "A note whose frontmatter isn't valid YAML is searched as if it had no properties.",
+    );
   });
 
   /**
-   * The documented recipe, run as the regex a caller would send, against the
-   * forms Obsidian indexes as a link to `Target Note`. `\|` is the only way to
-   * alias a link inside a table cell; `\#` is no escape, so `[[Target Note\#H]]`
-   * links to `Target Note\`, not to `Target Note`.
+   * The printed recipe, run as the regex a caller would send, against links as
+   * notes write them. `\|` is the only way to alias a link inside a table
+   * cell; `\#` is no escape, so `[[Target Note\#H]]` links to `Target Note\`.
    */
-  it('documents a backlinks recipe that matches every form Obsidian links', () => {
-    const logicDescription = obsidianSearchNotes.input.shape.logic.description ?? '';
-    const recipe = /`(\{"regexp": \[.*?\]\})`/.exec(logicDescription)?.[1];
-    if (!recipe) throw new Error('backlinks recipe not found in the `logic` description');
-    const [pattern] = (JSON.parse(recipe) as { regexp: [string, unknown] }).regexp;
+  describe('the backlink recipe', () => {
+    const [pattern, value] = (JSON.parse(backlinkRecipe()) as { regexp: [string, unknown] }).regexp;
     const backlink = new RegExp(pattern);
 
-    for (const body of [
-      'See [[Target Note]].',
-      'See [[Target Note|alias]].',
-      'See [[Target Note#Heading]].',
-      '| [[Target Note\\|alias]] |',
+    it('tests the note body, pattern first', () => {
+      expect(pattern).toBe('\\[\\[([^[\\]|#\\n]*/)?Target Note(\\.md)?(\\\\?\\||#|\\]\\])');
+      expect(value).toEqual({ var: 'content' });
+    });
+
+    it.each([
+      '[[Target Note]]',
+      '[[Target Note|alias]]',
+      '[[Target Note#Heading]]',
+      '![[Target Note]]',
+      '![[Target Note#^b]]',
       '![[Target Note\\|embed]]',
-    ]) {
-      expect(backlink.test(body), body).toBe(true);
-    }
-    for (const body of ['See [[Target Notes]].', 'See [[Target Note\\#Heading]].']) {
-      expect(backlink.test(body), body).toBe(false);
-    }
+      '[[Sub/Target Note]]',
+      '[[Deep/Er/Target Note]]',
+      '[[../Sub/Target Note]]',
+      '[[/Target Note]]',
+      '[[Target Note.md]]',
+      '[[Sub/Target Note.md#H|x]]',
+      '| [[Sub/Target Note\\|a]] |',
+      '[[ open [[Target Note]]',
+      '[[ open\n\n[[Sub/Target Note]]',
+    ])('matches %j', (body) => {
+      expect(backlink.test(`See ${body}.`)).toBe(true);
+    });
+
+    it.each([
+      '[[Target Note Extended]]',
+      '[[Target Notes]]',
+      '[[My Target Note]]',
+      '[[Sub/My Target Note]]',
+      '[[Other#Target Note]]',
+      '[[Other#Sub/Target Note]]',
+      '[[Other|Target Note]]',
+      '[[Other|Sub/Target Note]]',
+      '[[Target Note/Inner]]',
+      '[[Target Note\\#H]]',
+      '[[Target Note.mdx]]',
+      '[[ open\n\ndocs/Target Note]]',
+      '[[Other]] docs/Target Note]]',
+      '[t](Sub/Target%20Note.md)',
+      '[[target note]]',
+      'Target Note',
+    ])('leaves out %j', (body) => {
+      expect(backlink.test(`See ${body}.`)).toBe(false);
+    });
+
+    it.each([
+      ['unclosed links', '[[a '],
+      ['bare openers', '['],
+      ['folders that never end', '[[a/'],
+      ['repeated names in one link', 'Target Note/'],
+    ])('scans %s in linear time', async (_label, unit) => {
+      await expectLinearCost(
+        (size) => `[[${unit.repeat(Math.ceil(size / unit.length))}`,
+        (body) => backlink.test(body),
+      );
+    });
+
+    it('comes with what it misses and how to write the name', () => {
+      const { recovery } = obsidianSearchNotes.errors!.find(
+        (e) => e.reason === 'link_fields_unavailable',
+      )!;
+      expect(recovery).toContain('in any folder');
+      expect(recovery).toMatch(/case-sensitive/);
+      expect(recovery).toMatch(/Markdown links/);
+      expect(recovery).toMatch(/escape regex characters/i);
+      expect(recovery).toContain(
+        '`obsidian_get_note` with `format: "full"` and `includeLinks: true`',
+      );
+      // The escape it shows, read from the JSON it is written in, matches that name alone.
+      const escaped = /`(C[^`]*)`, written/.exec(recovery)?.[1];
+      const name = JSON.parse(`"${escaped}"`) as string;
+      const link = new RegExp(pattern.replace('Target Note', name));
+      expect(link.test('[[Sub/C++]]')).toBe(true);
+      expect(link.test('[[CC]]')).toBe(false);
+    });
   });
 
   it('does not claim backlinks lack an upstream source', () => {
