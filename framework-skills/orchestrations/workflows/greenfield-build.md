@@ -4,7 +4,7 @@ description: >
   Workflow: scaffold one or more new MCP server projects from `bunx @cyanheads/mcp-ts-core init` through design → build → polish → first public release. Each phase invokes a foundational skill end-to-end; this file is the sequencing and gates, not the procedural detail. Read `../SKILL.md` first for the universal rules and sub-agent strategy.
 metadata:
   author: cyanheads
-  version: "1.5"
+  version: "1.6"
   audience: external
   type: workflow
 ---
@@ -93,8 +93,8 @@ Plain commits on `main`, pushed to the private repo. They follow `git-wrapup`'s 
 ### Phase 4: Design validation
 Two sub-agents per target, sequential:
 
-1. **Review** — fresh sub-agent re-runs `design-mcp-server` against the existing `docs/design.md` cold (no `docs/idea.md`, no prior context). Goal: spot what the original author justified away. Output: hardened `docs/design.md`.
-2. **Gate** — sub-agent reads ONLY the hardened design and returns **PASS** or **FAIL**. PASS means "ready to build as-is." FAIL flags structural issues that would cause wasted build effort: missing tool the API clearly supports and users would expect; wrong endpoint or data model that would fail at runtime; contradictory constraints; missing error handling strategy for common failures. **Filter style preferences and marginal scope suggestions** — those are not gate failures.
+1. **Review** — fresh sub-agent re-runs `design-mcp-server` against the existing `docs/design.md` cold (no `docs/idea.md`, no prior context). Goal: spot what the original author justified away, tools that should merge or split included. Output: hardened `docs/design.md`.
+2. **Gate** — sub-agent reads ONLY the hardened design and returns **PASS** or **FAIL**. PASS means "ready to build as-is." FAIL flags structural issues that would cause wasted build effort: a user goal the planned tools can't answer; a tool that is only a small addition to another, or one overloaded enough to split (`design-mcp-server` § *Merge and split the surface*); wrong endpoint or data model that would fail at runtime; contradictory constraints; missing error handling strategy for common failures. **Filter style preferences and marginal scope suggestions** — those are not gate failures.
 
 If gate fails, spawn a focused fix sub-agent for that target, then re-gate.
 
@@ -114,7 +114,7 @@ Finish planned source cleanup here. If security review or release-branch checks 
 Orchestrator-direct mechanical verification per target: `bun run rebuild`, `bun run devcheck`, `bun run test:all` (or `test`), `bun run lint:packaging`. `LICENSE` present. No `TODO`/`FIXME` indicating unfinished work. `CHANGELOG.md` current. `docs/tree.md` reflects current structure. Fix anything red before Phase 16; this is verification, not a sub-agent task.
 
 ### Phase 17: Final wrap-up
-For a public launch, the orchestrator first scans the full Git history and current publication candidates for secrets and private content, then makes the repository public with `gh repo edit <owner>/<repo> --visibility public --accept-visibility-change-consequences`. Enable CodeQL with `gh workflow enable CodeQL` before opening the release PR so its `opened` event starts the scan. Enabling the workflow alone starts no run; the template has no `workflow_dispatch`. An alerts response of `404 no analysis found` before the first scan is not a clean scan or evidence of missing token scopes.
+For a public launch, the orchestrator first scans the full Git history and current publication candidates for secrets and private content, then makes the repository public with `gh repo edit <owner>/<repo> --visibility public --accept-visibility-change-consequences`. Enable CodeQL with `gh workflow enable CodeQL`, then push a commit to `main` and wait for its run before opening the release PR. Filling in the `contact_links` block of `.github/ISSUE_TEMPLATE/config.yml` with the repository URL is a natural one, since its reporting form exists only on a public repository. Enabling the workflow alone starts no run; the template has no `workflow_dispatch`. The release PR's own scan doesn't replace this one: a pull request run reports only alerts on the lines it changes, so alerts in the existing source would first appear on the push after the merge. Resolve every open alert on `main` first. An alerts response of `404 no analysis found` before the first scan is not a clean scan or evidence of missing token scopes.
 
 Version bump intent is typically **patch** — v0.1.0 was the scaffold tag; the launch is the first real release at v0.1.1. Runs `git-wrapup` end to end, Bash git only. In release PR mode it pushes `release/<version>` and opens the PR; otherwise nothing is pushed. No tag — Phase 18 merges, tags, pushes `main`, and publishes.
 
@@ -130,7 +130,7 @@ Version bump intent is typically **patch** — v0.1.0 was the scaffold tag; the 
 | 3 | Design gate sub-agents flag style preferences as failures | Gate prompt: "Do NOT flag style preferences or marginal scope suggestions — only structural issues that would cause wasted build effort" |
 | 4 | Sub-agent commits during Phase 1 despite the orchestration override | Phase 1 prompt restates: "Do NOT commit — leave working tree dirty for Phase 2" verbatim |
 | 5 | A checkpoint commit routed through `git-wrapup` end to end bumps the version mid-build, or opens a release PR in release PR mode | Checkpoint commits use `git-wrapup`'s commit conventions only (see "Checkpoint commits"); the full skill runs once, in Phase 17 |
-| 6 | The scaffolded CodeQL workflow fails on private pushes, or misses a PR opened while disabled | Disable it after Phase 2. For public launch, flip visibility and enable CodeQL before Phase 17 opens the PR. Close/reopen only a PR whose `opened` event already fired while the workflow was off |
+| 6 | The scaffolded CodeQL workflow fails on private pushes, misses a PR opened while disabled, or first scans the full source after the merge | Disable it after Phase 2. For public launch, flip visibility, enable CodeQL, and push a commit to `main` for a full scan before Phase 17 opens the PR. Close/reopen only a PR whose `opened` event already fired while the workflow was off |
 
 ## Checklist
 
@@ -151,5 +151,5 @@ Version bump intent is typically **patch** — v0.1.0 was the scaffold tag; the 
 - [ ] Phase 14: security-pass complete, findings addressed
 - [ ] Phase 15: final-state check — rebuild + devcheck + test:all + lint:packaging green; LICENSE; no TODO/FIXME
 - [ ] Phase 16: pre-launch commit per target
-- [ ] Phase 17: public-launch history/content scan clean, repository public and CodeQL active before the PR opens; version bumped, changelog authored, release commit per target (release PR open in release PR mode); no tag
+- [ ] Phase 17: public-launch history/content scan clean, repository public, CodeQL active, and a full scan of `main` with no open alerts before the PR opens; version bumped, changelog authored, release commit per target (release PR open in release PR mode); no tag
 - [ ] Phase 18: release — CodeQL check and PR-ref alerts read before merging (close/reopen only if the PR opened while disabled), published per scope, artifacts verified reachable; field-test issues closed with the version that fixed them

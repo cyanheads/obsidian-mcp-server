@@ -4,7 +4,7 @@ description: >
   Canonical reference for the unified `Context` object passed to every tool and resource handler in `@cyanheads/mcp-ts-core`. Covers the full interface, its `RequestContext` base, all sub-APIs (`ctx.log`, `ctx.state`, `ctx.requestInput`, `ctx.inputs`, `ctx.clientCapabilities`, `ctx.enrich`, `ctx.content`), and when to use each.
 metadata:
   author: cyanheads
-  version: "2.21"
+  version: "2.22"
   audience: external
   type: reference
 ---
@@ -356,7 +356,7 @@ The option shapes that refusal alone, on a tool call and a resource read alike. 
 
 ### The shape of a multi-round-trip handler
 
-Read `ctx.inputs` first, request only what is still missing, and write the call in return position so TypeScript narrows the line below it.
+Read `ctx.inputs` first, request what the handler still needs, and write the call in return position so TypeScript narrows the line below it. A handler that asks more than once requests its earlier inputs again beside the new one: each round carries only the answers it asked for (see § `ctx.inputs`).
 
 ```ts
 import { inputRequired, tool, z } from '@cyanheads/mcp-ts-core';
@@ -531,8 +531,9 @@ Populated once the client (or the legacy shim) has answered a `ctx.requestInput`
 | `dropped` | Keys the SDK dropped because the client sent a wrapped rather than a bare response object. Re-issue those requests instead of hard-failing |
 | `responses` | The raw response map, for kinds the helpers don't cover — filtered the same way |
 
-Three rules follow from what the SDK does *not* do:
+Four rules follow from what the SDK does *not* do:
 
+- **Answers do not accumulate across rounds.** A handler that reads `roots` in one round and asks for `confirm` in the next is re-entered with `confirm` alone. Request both in the later round, or keep the first answer in the `ctx.state` record that `requestState` names. Otherwise the two requests alternate: a 2025-era client gets an error once the round budget runs out, and a 2026-07-28 client never finishes.
 - **A response is client-supplied, even from a capable client.** It can arrive on a call nothing asked, so it proves a prompt was answered only alongside a record the handler redeemed.
 - **Responses are never re-validated against the schema the request advertised.** Pass the schema to `accepted(key, schema)` wherever the content matters, and treat every value as untrusted client input.
 - **`undefined` from `accepted()` collapses five different outcomes into one.** Missing, declined, cancelled, wrong response kind, and schema-invalid are indistinguishable through it. Branch on `view(key)` when decline/cancel needs different handling from "not asked yet" — as above, re-issuing a request the user already declined just burns rounds.
@@ -773,7 +774,7 @@ ctx.recoveryFor(reason: R): { recovery: { hint: string } }
 
 ### The wire hint follows the reason
 
-The contract is the single source of truth for the recovery hint, and the framework applies it where the failure leaves the handler: in the tool and resource factories, before the failure is logged and the envelope built, matched on `data.reason` alone. A throw-site `recovery` of any shape wins. The thrown `McpError` is never changed, so a handler-level test sees exactly what the throw site wrote; `runToolContract` applies the same fill, so a contract test sees the production envelope. The `≥5 words` lint rule on contract `recovery` is what makes the default worth sending.
+The contract is the single source of truth for the recovery hint, and the framework applies it where the failure leaves the handler: in the tool and resource factories, before the failure is logged and the envelope built, matched on `data.reason` alone. A `recovery` of any shape your code throws wins; a hint the framework itself throws as a default for the reason (`canvas_not_found`, `missing_table`) yields to yours (see `api-errors`). The thrown `McpError` is never changed, so a handler-level test sees exactly what the throw site wrote; `runToolContract` applies the same fill, so a contract test sees the production envelope. The `≥5 words` lint rule on contract `recovery` is what makes the default worth sending.
 
 ---
 
@@ -840,7 +841,7 @@ ctx.enrich.truncated({ shown, cap, ceiling?, guidance? }): void
 | No block | Calling `ctx.enrich` on a tool that declared no `enrichment` is a silent no-op (values are stripped by the parse) — the price of service-layer callability. |
 | Service usage | Services accepting `ctx: Context` can call `ctx.enrich(...)`; the value reaches `structuredContent` exactly as if the handler had. |
 | `format-parity` | Enrichment lives outside `output`, so the `format-parity` lint never requires it in `format()`. |
-| Trailer rendering | Per field: the definition's `enrichmentTrailer.render` if set, else the kind-tag (notice/total/echo/delta), else `**key:** value` with `label` replacing the key (objects/arrays `JSON.stringify`'d). A `render` overrides a kind-tagged field's default line; a `label` relabels only the generic and `delta` lines. A structured field with no `render` errors under `enrichment-trailer-render` — supply one so it renders as markdown; `structuredContent` keeps the full value regardless. |
+| Trailer rendering | Per field: the definition's `enrichmentTrailer.render` if set, else the kind-tag (notice/total/echo/delta), else `**key:** value` with `label` replacing the key (objects/arrays `JSON.stringify`'d). A field enriched as `undefined` renders nothing, as `structuredContent` carries no key for it, and its `render` is not called; a delta with one `undefined` side renders the object that remains, so pass `null` for a side with no value. A `render` overrides a kind-tagged field's default line; a `label` relabels only the generic and `delta` lines. A structured field with no `render` errors under `enrichment-trailer-render` — supply one so it renders as markdown; `structuredContent` keeps the full value regardless. |
 | Trailer escaping | Echo, delta, and generic values are data, often a value the agent sends back in its next call: their strings, and an object's JSON, render as code literals — a code span (`` `eyJvIjoyNX0_` ``), or a fenced block on its own lines when the value holds a line break, the fence one longer than the value's longest backtick run and at least three — so a CommonMark parse reads them back as written and a copied value carries no escapes. An empty string renders as nothing; numbers, booleans, and `null` render as themselves. Pass them raw — escaping or backtick-wrapping first shows in `structuredContent` too. A `render` result, a `label`, the `total` line, and the `notice` blockquote are authored Markdown and stay live; escape untrusted text embedded in a `notice` or `render` yourself. |
 | Trailer layout | One field per line. Every line of a `notice` is quoted (`\n`, `\r\n`, or `\r` ends a line; a blank one renders as `>`), so a multi-line notice stays one block quote. A field whose last line opens a block quote or a list item (`notice`, or a `render` ending in `>`, `-`, `*`, `1.`) gets a blank line after it, so the next field renders as its own block instead of being folded into that container by CommonMark lazy continuation. |
 

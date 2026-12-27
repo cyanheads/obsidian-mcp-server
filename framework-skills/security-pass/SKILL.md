@@ -4,7 +4,7 @@ description: >
   Review an MCP server for common security gaps: LLM-facing surfaces as injection vector (tools, resources, prompts, descriptions), scope blast radius, destructive ops without consent, upstream auth shape, input sinks (URL / path / roots / shell / schema strictness / ReDoS), tenant isolation, leakage through errors and telemetry, unbounded resources, and HTTP-mode deployment surface. Use before a release, after a batch of handler changes, or when the user asks for a security review, audit, or hardening pass. Produces grouped findings and a numbered options list.
 metadata:
   author: cyanheads
-  version: "1.17"
+  version: "1.18"
   audience: external
   type: audit
 ---
@@ -188,6 +188,7 @@ rg -n '\.passthrough\(\)|\.loose\(\)|looseObject\(|\.catchall\(' src/mcp-server/
 - Shell-using tools use an allowlist (never string-concat)?
 - Regex / glob / filter inputs bounded (length cap, complexity limits, execution timeout) — ReDoS-safe?
 - **The server's own patterns are linear-time on hostile input?** Every `.regex()` in an input schema, and every regex a handler or normalizer runs over caller text, sees attacker-length strings before any length cap applies. Loose "raw" patterns that admit un-normalized input (`\s*` runs, optional quotes and separators around a repeated group) are the usual source of polynomial backtracking. Time each one against a long adversarial string (thousands of spaces, then a character that forces failure). Milliseconds is fine; seconds is a finding.
+- **Built-ins that run over caller text get the same timing.** `String.prototype.normalize()` needs a bound on consecutive combining marks (`\p{M}`) before the call.
 - User-JSON merges reject `__proto__`, `constructor`, `prototype` keys?
 - **Lookup tables keyed by input-derived text are a `Map`, not an object literal?** The read direction of the same defect: `TABLE[key] ?? fallback` walks the prototype chain, so a key of `constructor` (or `toString`, `valueOf`) returns a function the `??` does not catch — it is not nullish — and string coercion then emits `function Object() { [native code] }` into the output. Lowercasing the key masks the camelCase members and leaves `constructor` reachable, so it is not a fix. A `Map` has no prototype chain; `Object.create(null)` works too.
 - **Input schemas `.strict()`** — unknown fields rejected, not silently passed to downstream code that destructures with `...rest`?
@@ -261,6 +262,9 @@ rg -n 'JSON.parse\b' src/
 - `JSON.parse` / Zod `.parse()` inputs have a size + nesting-depth limit applied before parse?
 - **Per-tenant per-tool** call rate limit (a single tenant looping `delete_record` 10k/sec hits you before it hits upstream)?
 - Concurrency cap on long-running tools so one tenant can't starve the event loop?
+- **Synchronous CPU per call** bounded? One process serves every session, so a handler that works through a batch in memory (parsing, matching, scoring) blocks them all until it returns. Build the costliest text the schema allows for one item, not a typical one, send the most items one call takes, and poll `/healthz` meanwhile. The fix is less work per item, plus a turn of the event loop (`setImmediate`) and a `ctx.signal` check between items; a resolved promise alone lets nothing else run.
+- **Answer size per byte of input** bounded? Caller text repeated beside each item of a batch multiplies one long string by the number of items. Return it once, or cap its length.
+- **Caches keyed by something the call shapes** (SQL text with one placeholder per list value, a pattern compiled per input) have a size limit or a fixed set of keys? Passing the list as one parameter (`json_each(?)`) keeps the SQL text the same for every list.
 
 **Smell:** `while (cursor) { results.push(...); cursor = next; }` with no max count. Or: `JSON.parse(await req.text())` with no `Content-Length` check upstream.
 

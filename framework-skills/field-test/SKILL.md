@@ -4,7 +4,7 @@ description: >
   Exercise tools, resources, and prompts against a live HTTP server via MCP JSON-RPC over curl. Starts the server, surfaces the catalog, runs real and adversarial inputs, measures every call (bytes, token estimate, wall-clock) and weighs the catalog, renders app tools' views in a headless MCP Apps host, and produces a tight report with concrete findings and numbered follow-up options. Use after adding or modifying definitions, or when the user asks to test, try out, or verify their MCP surface.
 metadata:
   author: cyanheads
-  version: "2.30"
+  version: "2.31"
   audience: external
   type: debug
 ---
@@ -313,9 +313,11 @@ mcp_stop() {
     sleep 0.5
   fi
   local held=""
-  [ -n "$port" ] && held=$(lsof -ti tcp:"$port" 2>/dev/null | tr '\n' ' ')
+  [ -n "$port" ] && held=$(lsof -ti tcp:"$port" -sTCP:LISTEN 2>/dev/null | paste -sd, -)
   if [ -n "$held" ]; then
-    echo "WARNING: port $port still held by PID(s) $held after stopping $pid — kill those before re-running"
+    local info; info=$(ps -o pid=,comm= -p "$held" 2>/dev/null | sed 's/^/  /')
+    echo "WARNING: port $port still has a listener after stopping $pid — confirm it belongs to this run before stopping it:"
+    if [ -n "$info" ]; then echo "$info"; else echo "  PID(s): $held"; fi
   elif kill -0 "$pid" 2>/dev/null; then
     echo "WARNING: PID $pid still alive after SIGKILL"
   else
@@ -410,9 +412,10 @@ Treat any hit as a `ux` finding in the report. The authoring rule lives under *T
 | `annotations.idempotentHint: true` | Call twice with same input — safe? |
 | Hits external API / live upstream | One call that exercises upstream; note rate-limit / timeout / transient-failure behavior |
 | The upstream marks records as revised, superseded, retracted, withdrawn, or provisional, or records scheduled changes | Currency: find a real record carrying that mark in the raw upstream response, fetch it through the tool, and confirm both surfaces say so. A record served as current while the upstream marks it otherwise is a `ux` finding, a `bug` when the upstream retracted or withdrew it. |
-| Chained with other tools (search → detail → act) | Run one representative chain end-to-end; does each step return the IDs/cursors the next needs? |
+| Chained with other tools (search → detail → act) | Run one representative chain end-to-end; does each step return the IDs/cursors the next needs? A step that only fetches a small fact the previous answer could have carried is a `ux` finding. |
 | `cursor` / `offset` / `limit` params | Pagination: second page, end-of-list |
 | Output can be truncated, capped, or spilled (`maxLength`-style caps, outline-on-overflow, canvas/dataframe spill, "showing N of M") | Truncation retrievability: force a response that truncates, then confirm the response both *discloses* the truncation and hands back the means to reach the rest — a cursor, an offset, a document/section selector, a canvas handle. Truncated data with no retrieval path is a `bug`, not a `nit`. |
+| Returns a record carrying arrays the upstream fills (files, authors, identifiers, tags) | Longest-list record: find a real record where those arrays run longest, not a typical one, call the tool on it with only its required inputs, and read the reply as the caller would. Two things are `ux` findings at any byte size: an array past 100 entries with no cap, full count, and way to reach the rest, and an array that mostly repeats a few values. A reply under the 24,000 B line still fails this, and so does a selector that can only drop the array. The fix is a cap with an offset, or distinct values with counts, never entries cut with no way to get them. |
 | Tool declared an `errors: [...]` contract | Error contract (tool): trigger ≥1 declared failure mode. Verify `result.structuredContent.error.code` matches the contract entry, `result.structuredContent.error.data.reason` is the declared reason (only present when the handler threw an `McpError` — `ctx.fail` always does, plain `throw new Error(...)` does not), and `content[0].text` is actionable. Reasons declared but unreachable from any input are dead contract entries. |
 | Resource declared an `errors: [...]` contract | Error contract (resource): trigger ≥1 declared failure mode by reading a URI that exercises it. Resources re-throw errors at the JSON-RPC level — verify `error.code` matches the contract entry and `error.data.reason` is the declared reason. (Resources don't use the `result.isError` envelope — they fail the request itself.) |
 | Mutator (write/update/delete/append/patch verbs, or `destructiveHint: true`) | Mutator response observability: run an intentionally-ambiguous input (typo path, wrong ID, already-deleted target). Confirm the response carries enough state (pre/post values, state-change discriminator) for the agent to detect intent-effect divergence without re-fetching. |
@@ -441,7 +444,7 @@ When a call surprises you — slow, hangs, returns terse output, surfaces an unh
 
 - **`content[]` is an array of blocks — read all of them, never just `content[0]`.** A success result is assembled as `[...ctx.content media blocks, ...the format()/JSON domain render, ...the enrichment trailer]`. Everything the handler put on `ctx.enrich` — empty-result notices, totals, query echoes, truncation disclosure — renders in that trailer, a **separate trailing block**, not inside the `format()` block. Quoting `content[0].text` and reporting those fields as absent from `content[]` is a false parity gap; the suggested fix (render them in `format()` too) would double-render them. Dump `.result.content` in full before claiming drift.
 - Tool domain errors return `{result: {content: [...], isError: true}}` — they live in `result`, not `error`. Check `isError`, not the JSON-RPC error field.
-- **Tool error code/reason** rides on `result.structuredContent.error.{code, message, data?.reason}` — inspect that, not just the text. `data` carries what the handler threw as an `McpError` (or a `ZodError`'s issues — the first 10, with `issuesCount` beside a cut list) plus the framework's `data.requestId`; plain `throw new Error(...)` won't populate `data.reason`. Use `ctx.fail`-thrown errors when the contract reason matters — a declared reason arrives with its contract `recovery` as `data.recovery.hint` even when the throw site passed none. The text in `result.content[0].text` mirrors the message, adds `Recovery: <hint>` when `data.recovery.hint` says something the message does not already say, and closes with `(reason <reason> · not retryable · retry after <value> · request <id>)` for whichever of `data.reason` / `data.retryable` / `data.retryAfter` / `data.requestId` is present — the numeric code stays JSON-only. The request id matches the `requestId` on that call's server log records.
+- **Tool error code/reason** rides on `result.structuredContent.error.{code, message, data?.reason}` — inspect that, not just the text. `data` carries what the handler threw as an `McpError` (or a `ZodError`'s issues — the first 10, with `issuesCount` beside a cut list) plus the framework's `data.requestId`; plain `throw new Error(...)` won't populate `data.reason`. Use `ctx.fail`-thrown errors when the contract reason matters — a declared reason arrives with its contract `recovery` as `data.recovery.hint` even when the throw site passed none. The text in `result.content[0].text` mirrors the message, adds `Recovery: <hint>` when `data.recovery.hint` says something the message does not already say, and closes with `(reason <reason> · not retryable · retry after <n> s · request <id>)` for whichever of `data.reason` / `data.retryable` / `data.retryAfter` / `data.requestId` is present — the numeric code stays JSON-only. The request id matches the `requestId` on that call's server log records.
 - **Resource errors** are JSON-RPC-level — they appear in the top-level `error.{code, data.reason}` field, not inside `result`. Resource handlers re-throw rather than producing an `isError` envelope.
 - JSON-RPC `error` only appears for protocol issues (bad session, malformed envelope, unknown method).
 - `mcp_call` already strips SSE framing. Pipe to `jq` for readability.
@@ -470,7 +473,7 @@ The report also goes to stdout; read the file instead, since `messages` grows wi
 
 | Reason names | Meaning |
 |:-------------|:--------|
-| A missing optional peer | `@modelcontextprotocol/client` or `@modelcontextprotocol/ext-apps` is not installed. With the user's go-ahead, `bun add -d` it; otherwise record app views as `skipped — requires <package>`. |
+| A missing optional peer | `@modelcontextprotocol/client` or `@modelcontextprotocol/ext-apps` is not installed. With the user's go-ahead, `bun add -d` it; adding `@modelcontextprotocol/client` also needs `@opentelemetry/api` in `devDependencies` at the range in `node_modules/@cyanheads/mcp-ts-core/package.json` (the scaffold has it), since the client pins an older one that Bun would install at the root, breaking telemetry. Otherwise record app views as `skipped — requires <package>`. |
 | No browser, or a browser path | No usable `chrome-headless-shell`. With the user's go-ahead, `npx @puppeteer/browsers install chrome-headless-shell@stable --path ~/.cache/puppeteer` (without `--path` it installs into the working directory, where the host never looks), or pass an existing build with `--browser`; otherwise record `skipped — requires chrome-headless-shell`. Never point `--browser` at a desktop browser. |
 | The server is unreachable | Wrong URL, or the Step 1 server died — `mcp_log <log>`. |
 | No such tool, no UI resource, an unreadable UI resource, or a `_meta.ui.csp` entry | A server finding (`bug`): the tool is unregistered, its `resourceUri` is missing, `resources/read` on the `ui://` URI fails, or a CSP domain entry is not a plain origin. |
@@ -563,6 +566,7 @@ End with:
 - [ ] **If a tool declared an `errors: [...]` contract:** ≥1 declared failure mode triggered; `result.structuredContent.error.code` and `data.reason` verified against the contract entry
 - [ ] **If a resource declared an `errors: [...]` contract:** ≥1 declared failure mode triggered; top-level JSON-RPC `error.code` and `error.data.reason` verified against the contract entry
 - [ ] **If any tool truncates, caps, or spills its output:** truncation forced; disclosure + a retrieval path (cursor, offset, selector, canvas handle) verified
+- [ ] **If a tool returns a record carrying arrays the upstream fills:** called on a real record where they run longest; each array past 100 entries has a cap, full count, and way to reach the rest, and none mostly repeats a few values
 - [ ] External-state / auth-gated tools handled explicitly (run, skip, or confirm)
 - [ ] **If the project publishes a root `skills/`:** every gate and identifier claim in each skill tested against live tool behavior, and each one that failed reported as a `bug`; when served over MCP, `skills/list` and the `skill://` reads checked
 - [ ] **If any tool carries `_meta.ui.resourceUri`:** each view rendered with `app-render` (Step 6); `initialized`, `errors`, `cspViolations`, the message log, and the screenshots checked; a missing peer or browser recorded as skipped, not as a server finding

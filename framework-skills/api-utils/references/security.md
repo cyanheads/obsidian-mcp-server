@@ -137,7 +137,7 @@ Defaults: `windowMs` 15 min, `maxRequests` 100, `cleanupInterval` 5 min, `maxTra
 | Method | Signature | Notes |
 |:-------|:----------|:------|
 | `configure` | `(config: Partial<RateLimitConfig>) -> void` | Merges partial config; restarts cleanup timer if `cleanupInterval` changed. Lowering `maxTrackedKeys` below the current tracked-key count trims the map to the new cap synchronously, before the call returns — one pass, expired windows dropped before live entries, live entries taken in least-recently-used order, survivors keeping their counts and reset times. Raising it, or restating a value at or above the current size, trims nothing. |
-| `check` | `(key, context?) -> void` | Throws `McpError(RateLimited)` with data `{ waitTimeSeconds, key, limit, windowMs }` when exceeded; annotates active OTEL span |
+| `check` | `(key, context?) -> void` | Throws `McpError(RateLimited)` with data `{ retryAfter, waitTimeSeconds, key, limit, windowMs }` when exceeded (`retryAfter` and `waitTimeSeconds` are both the seconds left in the window); annotates active OTEL span |
 | `getStatus` | `(key) -> { current, limit, remaining, resetTime } \| null` | Does NOT apply `keyGenerator` — pass the already-resolved key |
 | `getConfig` | `() -> RateLimitConfig` | Shallow copy of effective config |
 | `reset` | `() -> void` | Clears all tracked entries (no per-key reset) |

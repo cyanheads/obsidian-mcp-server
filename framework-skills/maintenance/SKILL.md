@@ -4,7 +4,7 @@ description: >
   Investigate, adopt, and verify dependency updates — with special handling for `@cyanheads/mcp-ts-core`. Captures what changed, understands why, cross-references against the codebase, adopts framework improvements, syncs project skills, and runs final checks. Supports two entry modes: run the full flow end-to-end, or review updates you already applied.
 metadata:
   author: cyanheads
-  version: "2.11"
+  version: "2.12"
   audience: external
   type: workflow
 ---
@@ -41,6 +41,8 @@ Note: `bun update --latest` crosses semver majors; `bun update` alone respects r
 ```bash
 bun update --latest
 ```
+
+**`@opentelemetry/api` follows the framework, not npm.** Keep it in `devDependencies` at the range `node_modules/@cyanheads/mcp-ts-core/package.json` declares in `dependencies`, and put it back when `--latest` moves it. With any other version at the root, the OpenTelemetry SDK loads a different copy than the framework and telemetry fails to start; `lint:packaging` reports the split. A project scaffolded before the pin adds it, plus `"@opentelemetry/api"` in `devcheck.config.json` under `depcheck.ignores` and `outdated.allowlist`.
 
 Capture the `↑ package old → new` lines from stdout — these feed Step 3. Alternatively, diff `bun.lock` to surface version deltas after the fact.
 

@@ -229,7 +229,7 @@ pdfParser.fillForm(doc, {
 |:-------|:----------|
 | `extract` | `(html, options?, context?) -> Promise<ExtractArticleResult>` |
 
-Extracts a page's main article content with Defuddle over a `linkedom` DOM, as Markdown (the default) or cleaned HTML, plus best-effort metadata. Only `content` is guaranteed; every other field is omitted when the page does not provide it.
+Extracts a page's or HTML fragment's main article content with Defuddle over a `linkedom` DOM, as Markdown (the default) or cleaned HTML, plus best-effort metadata. Only `content` is guaranteed; every other field is omitted when the page does not provide it.
 
 ```ts
 interface ExtractArticleOptions {

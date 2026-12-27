@@ -4,7 +4,7 @@ description: >
   Scaffold a new service integration. Use when the user asks to add a service, integrate an external API, or create a reusable domain module with its own initialization and state.
 metadata:
   author: cyanheads
-  version: "1.15"
+  version: "1.16"
   audience: external
   type: reference
 ---
@@ -136,7 +136,7 @@ async fetchItem(id: string, ctx: Context): Promise<Item> {
 
 ### When you need finer-grained HTTP error classification
 
-`fetchWithTimeout` already maps status codes to appropriate error codes (see key principle 2 above) and captures `Retry-After` (`error.data.retryAfter`) and the response body (`error.data.body`). Use `httpErrorFromResponse` instead when you hold the `Response` yourself — a raw `fetch`, or an HTTP client `fetchWithTimeout` does not wrap — or need what its options add: a `service` name in the message, extra `data` fields, a per-status `codeOverride`, or the full URL under `includeUrl`:
+`fetchWithTimeout` already maps status codes to appropriate error codes (see key principle 2 above) and captures `Retry-After` (`error.data.retryAfter`, whole seconds) and the response body (`error.data.body`). Use `httpErrorFromResponse` instead when you hold the `Response` yourself — a raw `fetch`, or an HTTP client `fetchWithTimeout` does not wrap — or need what its options add: a `service` name in the message, extra `data` fields, a per-status `codeOverride`, or the full URL under `includeUrl`:
 
 ```typescript
 import { httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
@@ -158,7 +158,7 @@ async fetchItem(id: string, ctx: Context): Promise<Item> {
 }
 ```
 
-`httpErrorFromResponse` maps the full status table (401/403/408/422/429/5xx) to the appropriate `JsonRpcErrorCode`, captures the response body (truncated), and forwards `Retry-After` headers into `error.data.retryAfter`. The codes it produces line up with `withRetry`'s transient-code set, so retryable HTTP failures (429, 503, 504) are retried automatically and non-retryable ones (401, 404, 422) fail immediately.
+`httpErrorFromResponse` maps the full status table (401/403/408/422/429/5xx) to the appropriate `JsonRpcErrorCode`, captures the response body (truncated), and reads a `Retry-After` header, delta-seconds or HTTP-date, into `error.data.retryAfter` as whole seconds. The codes it produces line up with `withRetry`'s transient-code set, so retryable HTTP failures (429, 503, 504) are retried automatically and non-retryable ones (401, 404, 422) fail immediately.
 
 Both helpers keep the captured body on the server: `error.data.body` and `error.data.responseBody` read it and the failure log records it, but the client receives it only when the call opts in — `exposeBody: true` on `httpErrorFromResponse`, `exposeErrorBody: true` on `fetchWithTimeout`. Opt in for an upstream whose error text is safe and useful to the agent, such as a validation message naming the rejected parameter; otherwise tell the agent what to do next with a recovery hint.
 
