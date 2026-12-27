@@ -42,6 +42,20 @@ const opens = (vault: NoteVault) =>
 const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
   res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
 
+/**
+ * `content[]` ends with the `requestedPath` and `notice` that `structuredContent`
+ * carries. The notice is authored Markdown, so its code spans read as their text.
+ */
+function expectDisclosed(
+  res: Awaited<ReturnType<typeof runToolContract>>,
+  requestedPath: string,
+  notice: string,
+): void {
+  expect(markdownText((res.content.at(-1) as { text: string }).text)).toBe(
+    `requestedPath: ${requestedPath}\n${notice.replaceAll('`', '')}`,
+  );
+}
+
 afterEach(() => {
   setObsidianService(undefined);
 });
@@ -146,10 +160,7 @@ describe('obsidian_open_in_ui', () => {
         requestedPath: path,
         notice,
       });
-      // The notice is authored Markdown, so its code spans read as their text.
-      expect(markdownText((res.content.at(-1) as { text: string }).text)).toBe(
-        `requestedPath: ${path}\n${notice.replaceAll('`', '')}`,
-      );
+      expectDisclosed(res, path, notice);
     },
   );
 
@@ -225,9 +236,7 @@ describe('obsidian_open_in_ui — the file a missing path stands for, with failI
       notice,
     });
     expect(textOf(res)).toContain('**Opened Ideas/Release v1.2.md**');
-    expect(markdownText((res.content.at(-1) as { text: string }).text)).toBe(
-      `requestedPath: Ideas/Release v1.2\n${notice.replaceAll('`', '')}`,
-    );
+    expectDisclosed(res, 'Ideas/Release v1.2', notice);
   });
 
   it.each([
@@ -284,7 +293,7 @@ describe('obsidian_open_in_ui — the file a missing path stands for, with failI
       requestedPath: path,
       notice,
     });
-    expect(textOf(res)).toContain('requestedPath:');
+    expectDisclosed(res, path, notice);
   });
 
   it('still fails note_missing by default, with that note suggested', async () => {
@@ -407,14 +416,15 @@ describe('obsidian_open_in_ui — a link to a heading or block', () => {
     expect(opens(vault)).toEqual([`${file}${place}`]);
     expect(vault.opened).toBe(file);
     expect(vault.files()).toEqual(FILES.toSorted());
+    const notice = `\`${path}\` links to a place in \`${file}\`, which was opened. Obsidian goes to \`${place}\` when the file has it, and does not say whether it did. Pass \`${file}\` to other tools.`;
     expect(res.structuredContent).toEqual({
       path: file,
       opened: true,
       createdIfMissing: false,
       requestedPath: path,
-      notice: `\`${path}\` links to a place in \`${file}\`, which was opened. Obsidian goes to \`${place}\` when the file has it, and does not say whether it did. Pass \`${file}\` to other tools.`,
+      notice,
     });
-    expect(textOf(res)).toContain(`requestedPath:`);
+    expectDisclosed(res, path, notice);
   });
 
   /** Each reads as the name of a file: `C.md` is not what was asked for. */
