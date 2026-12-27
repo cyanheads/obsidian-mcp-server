@@ -98,7 +98,7 @@
     },
     "OBSIDIAN_DENY_PATHS": {
       "title": "Denied Paths",
-      "description": "Comma-separated vault-relative paths withheld from reads and writes, overriding both allowlists. An entry covers every spelling the filesystem can treat as the same name: letter case, full Unicode case folding (`Strasse` also denies `Straße`), composed and decomposed accents, and a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders. Unset = nothing denied. Example: 'private/,journal/therapy/'. Setting it disables obsidian_move_note.",
+      "description": "Comma-separated vault-relative paths withheld from reads and writes, overriding both allowlists. An entry also covers the same name in another letter case, by full Unicode case folding (`Strasse` also denies `Straße`), with composed or decomposed accents, and with a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders. Unset = nothing denied. Example: 'private/,journal/therapy/'. Setting it disables obsidian_move_note.",
       "type": "string",
       "required": false,
       "default": ""

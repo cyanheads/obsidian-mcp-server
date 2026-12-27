@@ -63,7 +63,7 @@
         },
         {
           "name": "OBSIDIAN_DENY_PATHS",
-          "description": "Optional comma-separated vault-relative paths withheld from reads and writes. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists; denied paths are left out of listings, search results, and tag counts. An entry covers every spelling the filesystem can treat as the same name: letter case, full Unicode case folding (`Strasse` also denies `Straße`), composed and decomposed accents, and a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders. Unset = nothing denied. Example: 'private/,journal/therapy/'. Setting it disables obsidian_move_note.",
+          "description": "Optional comma-separated vault-relative paths withheld from reads and writes. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists; denied paths are left out of listings, search results, and tag counts. An entry also covers the same name in another letter case, by full Unicode case folding (`Strasse` also denies `Straße`), with composed or decomposed accents, and with a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders. Unset = nothing denied. Example: 'private/,journal/therapy/'. Setting it disables obsidian_move_note.",
           "format": "string",
           "isRequired": false
         },
@@ -167,7 +167,7 @@
         },
         {
           "name": "OBSIDIAN_DENY_PATHS",
-          "description": "Optional comma-separated vault-relative paths withheld from reads and writes. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists; denied paths are left out of listings, search results, and tag counts. An entry covers every spelling the filesystem can treat as the same name: letter case, full Unicode case folding (`Strasse` also denies `Straße`), composed and decomposed accents, and a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders. Unset = nothing denied. Example: 'private/,journal/therapy/'. Setting it disables obsidian_move_note.",
+          "description": "Optional comma-separated vault-relative paths withheld from reads and writes. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists; denied paths are left out of listings, search results, and tag counts. An entry also covers the same name in another letter case, by full Unicode case folding (`Strasse` also denies `Straße`), with composed or decomposed accents, and with a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders. Unset = nothing denied. Example: 'private/,journal/therapy/'. Setting it disables obsidian_move_note.",
           "format": "string",
           "isRequired": false
         },

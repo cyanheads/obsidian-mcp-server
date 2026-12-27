@@ -44,9 +44,8 @@ export interface DenyShadowedPath {
  * already in `normalize()` form and deduplicated by the config parser, so
  * matching is a straight prefix-or-equal compare. The deny list wins over
  * every allow rule, write-implies-read included, and is compared by the wider
- * `pathIdentity`, so a denied folder is denied under every spelling that can
- * reach it. The allowlists are not: that comparison also joins names that can
- * be two folders, which is safe to refuse and unsafe to grant.
+ * `pathIdentity`. The allowlists are not: that comparison also joins names that
+ * can be two folders, which is safe to refuse and unsafe to grant.
  */
 export class PathPolicy {
   readonly #readPaths: readonly string[] | undefined;
@@ -351,16 +350,16 @@ export function normalizeNames(path: string, form: 'NFC' | 'NFD'): string {
 }
 
 /**
- * A key two vault paths share whenever they can name one file: `normalize()`,
- * then full Unicode case folding with canonical equivalence, as APFS compares
- * names (`Straße`, `STRASSE`, and `Straſſe` are one folder there), with the two
- * no-break spaces (U+00A0, U+202F) read as the plain space Obsidian creates a
- * file under. Compare keys only with keys; never send one upstream.
+ * The key two vault paths are compared by where they may name one file:
+ * `normalize()`, then full Unicode case folding with canonical equivalence, as
+ * APFS compares names (`Straße`, `STRASSE`, and `Straſſe` are one folder there),
+ * with the two no-break spaces (U+00A0, U+202F) read as the plain space Obsidian
+ * creates a file under. Compare keys only with keys; never send one upstream.
  *
- * The reverse does not hold. `ı` and `i` share a key and are two names on
- * APFS, and a case-sensitive filesystem keeps most of these pairs apart, so a
- * shared key can refuse a path or make a write wait, and never grants access,
- * filters a result, or picks a note.
+ * A shared key doesn't make two paths one file. `ı` and `i` share one and are
+ * two names on APFS, and a case-sensitive filesystem keeps most of these pairs
+ * apart, so a shared key can refuse a path or make a write wait, and never
+ * grants access, filters a result, or picks a note.
  *
  * NFD on both sides of the fold, not NFC: a letter that carries an iota
  * subscript and another mark folds to a different mark order from its composed

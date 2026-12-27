@@ -142,7 +142,7 @@ const ServerConfigSchema = z.object({
     'Optional vault-relative folder allowlist for write operations. Same syntax as OBSIDIAN_READ_PATHS. Write paths are implicitly readable. Unset = full vault, or the read scope when reads are restricted; paths in OBSIDIAN_DENY_PATHS stay denied. Setting it disables obsidian_move_note.',
   ),
   denyPaths: envPathList.describe(
-    'Optional vault-relative blocklist for reads and writes alike. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists: a denied path is unreadable and unwritable, and absent from listings, search results, and tag counts. An entry covers every spelling the filesystem can treat as the same name: letter case, full Unicode case folding (`Strasse` also denies `Straße`), composed and decomposed accents, and a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders (`ı` and `i`, or `Straße` and `Strasse` on a case-sensitive one). Unset = nothing denied. Setting it disables obsidian_move_note.',
+    'Optional vault-relative blocklist for reads and writes alike. Same syntax as OBSIDIAN_READ_PATHS. Wins over both allowlists: a denied path is unreadable and unwritable, and absent from listings, search results, and tag counts. An entry also covers the same name in another letter case, by full Unicode case folding (`Strasse` also denies `Straße`), with composed or decomposed accents, and with a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders (`ı` and `i`, or `Straße` and `Strasse` on a case-sensitive one). Unset = nothing denied. Setting it disables obsidian_move_note.',
   ),
   readOnly: envBoolean
     .default(false)

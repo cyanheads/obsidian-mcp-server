@@ -3,7 +3,7 @@
  * at a time per note. A call takes the turn of every path it writes, in one
  * step, before the read its write is based on, and holds it through its last
  * read; a call on a different note never waits for it. Paths are compared by
- * `pathIdentity`, so every spelling of one file shares a turn.
+ * `pathIdentity`, so the spellings of a name that it joins share a turn.
  *
  * Process-local: it orders the calls of this server only. A write from Obsidian
  * itself, a sync client, or another server is caught by the conditional `PUT`
