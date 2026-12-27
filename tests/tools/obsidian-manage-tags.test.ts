@@ -1383,15 +1383,19 @@ describe('obsidian_manage_tags / a note whose YAML does not parse', () => {
 });
 
 describe('obsidian_manage_tags / the tags it reports after a change', () => {
-  /** From the first `PUT` on, answer note JSON with the properties and tags of `older`, as Obsidian can right after a write. */
+  /**
+   * Answer note JSON with the properties and tags of `older`: from the first
+   * `PUT` on, as Obsidian can right after a write, or from the first `GET`.
+   */
   const lagBehind = (
     vault: ReturnType<typeof installNoteVault>,
     older: { frontmatter: object; tags: string[] },
+    from: 'PUT' | 'GET' = 'PUT',
   ) => {
-    let written = false;
+    let started = false;
     vault.after = ({ headers, method }) => {
-      written ||= method === 'PUT';
-      if (!written || method !== 'GET' || !headers.get('accept')?.includes('note+json')) return;
+      started ||= method === from;
+      if (!started || method !== 'GET' || !headers.get('accept')?.includes('note+json')) return;
       return mockResponse(JSON.stringify({ ...noteJson(vault.text('N.md') ?? ''), ...older }), {
         status: 200,
         headers: { 'content-type': 'application/json', 'content-disposition': 'attachment' },
@@ -1538,7 +1542,8 @@ describe('obsidian_manage_tags / the tags it reports after a change', () => {
     ],
   ])('follow Obsidian on %s', async (_label, note, answer, op, tags) => {
     const vault = installNoteVault({ 'N.md': note });
-    lagBehind(vault, answer as { frontmatter: object; tags: string[] });
+    // From the first read, since a call that changes nothing sends no `PUT`.
+    lagBehind(vault, answer as { frontmatter: object; tags: string[] }, 'GET');
     expect(resultOf(await callTags(op)).tags).toEqual(tags);
   });
 });
