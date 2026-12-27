@@ -6,8 +6,12 @@
  * The list is every `peerDependencies` entry named `@opentelemetry/*`, plus
  * `@hono/otel`, in `@cyanheads/mcp-ts-core/package.json` resolved from the
  * project root: the installed framework in a server, the package itself (by
- * self-reference) in the framework. Each package moves into the project's
- * `dependencies` at its declared peer range, out of `peerDependencies`,
+ * self-reference) in the framework. `@opentelemetry/api` joins them at the
+ * framework's own `dependencies` range: as a direct dependency it is the copy
+ * installed at the root, where these packages look for it. Without it a
+ * lockfile can hold an older one there, which they fail to load with
+ * (cyanheads/mcp-ts-core#936). Each package moves into the project's
+ * `dependencies` at its declared range, out of `peerDependencies`,
  * `peerDependenciesMeta`, and `devDependencies`, so `--omit=peer` keeps it
  * while every other optional peer stays out. Then `bun install --omit=dev
  * --omit=peer --ignore-scripts` runs with every argument given to this script
@@ -33,20 +37,27 @@ interface Manifest {
   peerDependenciesMeta?: Record<string, unknown>;
 }
 
-/** The OTel optional peers a framework manifest declares, keyed by name, at their declared ranges. */
-export function otelPeers(framework: Manifest): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(framework.peerDependencies ?? {}).filter(
-      ([name]) => name.startsWith('@opentelemetry/') || name === '@hono/otel',
-    ),
+const API_PACKAGE = '@opentelemetry/api';
+
+/**
+ * The OTel optional peers a framework manifest declares and the
+ * `@opentelemetry/api` it depends on, keyed by name, at their declared ranges.
+ * Empty when it declares no OTel peer.
+ */
+export function otelPackages(framework: Manifest): Record<string, string> {
+  const peers = Object.entries(framework.peerDependencies ?? {}).filter(
+    ([name]) => name.startsWith('@opentelemetry/') || name === '@hono/otel',
   );
+  if (peers.length === 0) return {};
+  const api = framework.dependencies?.[API_PACKAGE];
+  return Object.fromEntries(api === undefined ? peers : [[API_PACKAGE, api], ...peers]);
 }
 
 function main(args: string[]): number {
   const manifestPath = join(process.cwd(), 'package.json');
   const frameworkPath = createRequire(manifestPath).resolve('@cyanheads/mcp-ts-core/package.json');
-  const peers = otelPeers(JSON.parse(readFileSync(frameworkPath, 'utf8')) as Manifest);
-  const names = Object.keys(peers);
+  const packages = otelPackages(JSON.parse(readFileSync(frameworkPath, 'utf8')) as Manifest);
+  const names = Object.keys(packages);
   if (names.length === 0) {
     console.error(
       `install-otel: ${frameworkPath} declares no @opentelemetry/* or @hono/otel peerDependencies — nothing to install.`,
@@ -55,7 +66,7 @@ function main(args: string[]): number {
   }
 
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Manifest;
-  manifest.dependencies = { ...manifest.dependencies, ...peers };
+  manifest.dependencies = { ...manifest.dependencies, ...packages };
   for (const name of names) {
     delete manifest.peerDependencies?.[name];
     delete manifest.peerDependenciesMeta?.[name];
@@ -64,7 +75,7 @@ function main(args: string[]): number {
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(
     `install-otel: ${names.length} OpenTelemetry packages from ${frameworkPath}: ` +
-      names.map((name) => `${name}@${peers[name]}`).join(' '),
+      names.map((name) => `${name}@${packages[name]}`).join(' '),
   );
 
   const install = spawnSync(

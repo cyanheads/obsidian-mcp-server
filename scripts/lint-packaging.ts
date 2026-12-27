@@ -148,6 +148,14 @@
  *      and `init` fills it from git config only when the scaffolding user has
  *      a `user.name` there, so a scaffold can reach a release with `""`.
  *      Skipped when there is no `package.json` (cyanheads/mcp-ts-core#272).
+ *  19. One loaded `@opentelemetry/api` version: the copy the OpenTelemetry SDK
+ *      loads (its own nested one, else the one at the root of `node_modules`,
+ *      where it finds it once installed) must be the framework's version. A
+ *      dependency that pins an older minor, or a pin of the server's own left
+ *      behind by a framework update, puts another at the root and nests the
+ *      framework's, and then telemetry fails to start or drops what the
+ *      framework records. Skipped when neither copy is in this layout
+ *      (cyanheads/mcp-ts-core#936).
  *
  * Every check skips cleanly when its input is absent — consumers who deleted
  * `manifest.json` for an HTTP-only deploy, or who haven't built a bundle,
@@ -1941,6 +1949,33 @@ async function loadSkillTreeValidator(): Promise<SkillTreeValidator> {
   return ((await import(source)) as { validateSkillTree: SkillTreeValidator }).validateSkillTree;
 }
 
+const API_PACKAGE = '@opentelemetry/api';
+
+/**
+ * Check 19: the framework and the OpenTelemetry SDK load one version of
+ * `@opentelemetry/api`, read from the installed tree under `nodeModules`. An
+ * SDK that is not installed is judged by the root copy, the one it loads when a
+ * deploy step adds it to the same lockfile.
+ */
+export function checkTelemetryApiCopies(nodeModules: string): string[] {
+  const framework = join(nodeModules, '@cyanheads', 'mcp-ts-core');
+  const versionIn = (dir: string): string | undefined => {
+    const read = tryReadJson<{ version?: string }>(join(dir, API_PACKAGE, 'package.json'));
+    return read.kind === 'ok' ? read.data.version : undefined;
+  };
+  const root = versionIn(nodeModules);
+  const own = versionIn(join(framework, 'node_modules')) ?? root;
+  const sdk = versionIn(join(nodeModules, '@opentelemetry', 'sdk-node', 'node_modules')) ?? root;
+  if (own === undefined || sdk === undefined || own === sdk) return [];
+  const manifest = tryReadJson<{ dependencies?: Record<string, string> }>(
+    join(framework, 'package.json'),
+  );
+  const range = (manifest.kind === 'ok' && manifest.data.dependencies?.[API_PACKAGE]) || `~${own}`;
+  return [
+    `node_modules holds ${API_PACKAGE} ${sdk} for the OpenTelemetry packages and ${own} for @cyanheads/mcp-ts-core, so telemetry fails to start or drops what the framework records — set "${API_PACKAGE}": "${range}" in package.json devDependencies and run bun install`,
+  ];
+}
+
 async function main(): Promise<void> {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -2120,6 +2155,9 @@ async function main(): Promise<void> {
       warnings.push(...result.warnings);
     }
   }
+
+  // ── Installed @opentelemetry/api copies (check 19) ──
+  errors.push(...checkTelemetryApiCopies(resolve('node_modules')));
 
   // ── Dockerfile build platform (check 15) ──
   const dockerfilePath = resolve('Dockerfile');
