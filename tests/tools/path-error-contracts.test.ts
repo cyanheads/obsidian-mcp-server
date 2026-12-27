@@ -23,6 +23,7 @@ import { obsidianGetNote } from '@/mcp-server/tools/definitions/obsidian-get-not
 import { obsidianListNotes } from '@/mcp-server/tools/definitions/obsidian-list-notes.tool.js';
 import { obsidianManageFrontmatter } from '@/mcp-server/tools/definitions/obsidian-manage-frontmatter.tool.js';
 import { obsidianManageTags } from '@/mcp-server/tools/definitions/obsidian-manage-tags.tool.js';
+import { obsidianMoveNote } from '@/mcp-server/tools/definitions/obsidian-move-note.tool.js';
 import { obsidianOpenInUi } from '@/mcp-server/tools/definitions/obsidian-open-in-ui.tool.js';
 import { obsidianPatchNote } from '@/mcp-server/tools/definitions/obsidian-patch-note.tool.js';
 import { obsidianReplaceInNote } from '@/mcp-server/tools/definitions/obsidian-replace-in-note.tool.js';
@@ -32,7 +33,9 @@ import {
   ObsidianService,
   setObsidianService,
 } from '@/services/obsidian/obsidian-service.js';
+import { FILES } from '../file-samples.js';
 import { contractErrorOf, makeTestConfig, mockResponse } from '../helpers.js';
+import { installNoteVault, type NoteVault } from '../note-vault.js';
 
 /** A folder path and a dot-segment path, substituted into each tool's own input shape. */
 const FOLDER = 'Inbox';
@@ -41,15 +44,17 @@ const TRAVERSAL = '../outside.md';
 /**
  * Reply the way Local REST API answers a note-read URL that names a folder:
  * `200`, a bare `application/json` listing, no `Content-Disposition` — on GET
- * and on the HEAD behind the size probes. Every request is recorded so the
- * traversal cases can assert nothing reached the upstream at all.
+ * and on the HEAD behind the size probes. The vault root lists the folder.
+ * Every request is recorded so the traversal cases can assert nothing reached
+ * the upstream at all.
  */
 function installFolderUpstream(): string[] {
   const requests: string[] = [];
   const fetchImpl: ObsidianFetch = async (url, init) => {
     const u = new URL(url);
     requests.push(`${(init.method ?? 'GET').toUpperCase()} ${u.pathname}`);
-    const body = JSON.stringify({ files: ['a.md', 'b.md', 'nested/'] });
+    const files = u.pathname === '/vault/' ? [`${FOLDER}/`] : ['a.md', 'b.md', 'nested/'];
+    const body = JSON.stringify({ files });
     return mockResponse(init.method === 'HEAD' ? '' : body, {
       status: 200,
       headers: {
@@ -65,7 +70,7 @@ function installFolderUpstream(): string[] {
 interface Cell {
   /** Minimal valid input addressing `path` — the shortest route to the path guard. */
   input: (path: string) => Record<string, unknown>;
-  /** Type-erased — the matrix spans nine unrelated input/output shapes. */
+  /** Type-erased — the matrix spans unrelated input/output shapes. */
   tool: AnyToolDefinition;
 }
 
@@ -97,6 +102,15 @@ const MATRIX: Cell[] = [
   { tool: obsidianOpenInUi, input: (p) => ({ path: p }) },
 ];
 
+/**
+ * Kept out of {@link MATRIX}, whose tools also answer `path_forbidden`: this one
+ * is disabled whenever a path policy is set, so it declares no such reason.
+ */
+const MOVE_CELL: Cell = {
+  tool: obsidianMoveNote,
+  input: (p) => ({ ...byPath(p), destination: 'Archive/' }),
+};
+
 /** The recovery sentence this tool's contract advertises for `reason`. */
 function declaredRecovery(tool: AnyToolDefinition, reason: string): string {
   const entry = tool.errors?.find((e) => e.reason === reason);
@@ -109,22 +123,26 @@ afterEach(() => {
 });
 
 describe('path_is_directory reaches every tool that declares it', () => {
-  it.each(MATRIX.map((c) => [c.tool.name, c] as const))('%s', async (_name, cell) => {
-    installFolderUpstream();
+  it.each([...MATRIX, MOVE_CELL].map((c) => [c.tool.name, c] as const))(
+    '%s',
+    async (_name, cell) => {
+      installFolderUpstream();
 
-    expect(await contractErrorOf(cell.tool, cell.input(FOLDER))).toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      data: {
-        reason: 'path_is_directory',
-        path: FOLDER,
-        recovery: { hint: declaredRecovery(cell.tool, 'path_is_directory') },
-      },
-    });
-  });
+      expect(await contractErrorOf(cell.tool, cell.input(FOLDER))).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'path_is_directory',
+          path: FOLDER,
+          recovery: { hint: declaredRecovery(cell.tool, 'path_is_directory') },
+        },
+      });
+    },
+  );
 });
 
 const TRAVERSAL_MATRIX: Cell[] = [
   ...MATRIX,
+  MOVE_CELL,
   { tool: obsidianListNotes, input: (p) => ({ path: p }) },
 ];
 
@@ -141,6 +159,161 @@ describe('path_traversal reaches every tool that declares it', () => {
     });
     expect(requests).toEqual([]);
   });
+});
+
+/** Every call that edits part of a file, or reads its text, as `[name, tool, input minus target]`. */
+const TEXT_EDITS: TargetCell[] = [
+  ['append', obsidianAppendToNote, { content: 'x' }],
+  ...(['heading', 'block', 'frontmatter'] as const).flatMap((type): TargetCell[] => {
+    const call = { section: { type, target: 'k' }, content: 'x' };
+    return [
+      [`append to a ${type}`, obsidianAppendToNote, call],
+      [`patch a ${type}`, obsidianPatchNote, { ...call, operation: 'replace' }],
+      [`write a ${type}`, obsidianWriteNote, call],
+    ];
+  }),
+  ['replace', obsidianReplaceInNote, { replacements: [{ search: 'a', replace: 'b' }] }],
+  ['set a property', obsidianManageFrontmatter, { operation: 'set', key: 'k', value: 1 }],
+  ['delete a property', obsidianManageFrontmatter, { operation: 'delete', key: 'k' }],
+  ['add a tag', obsidianManageTags, { operation: 'add', tags: ['x'] }],
+  ['remove a tag', obsidianManageTags, { operation: 'remove', tags: ['x'] }],
+];
+const TEXT_READS: TargetCell[] = [
+  ['get content', obsidianGetNote, { format: 'content' }],
+  ['get full', obsidianGetNote, { format: 'full' }],
+  ['get document-map', obsidianGetNote, { format: 'document-map' }],
+  [
+    'get section',
+    obsidianGetNote,
+    { format: 'section', section: { type: 'heading', target: 'k' } },
+  ],
+  ['get a property', obsidianManageFrontmatter, { operation: 'get', key: 'k' }],
+  ['list tags', obsidianManageTags, { operation: 'list' }],
+];
+
+describe('not_text reaches every call that edits or shows part of a file', () => {
+  const PDF = 'Papers/report.pdf';
+  const { bytes } = FILES['report.pdf'];
+
+  /** The call fails `not_text` with this tool's own recovery, on both surfaces, and changes no byte. */
+  async function expectNotText(
+    vault: NoteVault,
+    [, tool, input]: TargetCell,
+    target: Record<string, unknown>,
+    path: string,
+  ) {
+    const before = Buffer.from(vault.bytes(path) ?? []);
+    const { error, text } = await denialOf(tool, { ...input, target });
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path, reason: 'not_text', recovery: { hint: declaredRecovery(tool, 'not_text') } },
+    });
+    expect(text).toContain('is not UTF-8 text');
+    expect(text).toContain('obsidian_open_in_ui');
+    expect(vault.bytes(path)).toEqual(before);
+  }
+
+  it.each([...TEXT_EDITS, ...TEXT_READS])('%s on a PDF, after one download', async (...cell) => {
+    const vault = installNoteVault({ [PDF]: bytes });
+    await expectNotText(vault, cell, { type: 'path', path: PDF }, PDF);
+    expect(vault.requests.map((r) => [r.method, r.headers.get('accept')])).toEqual([
+      ['GET', 'text/markdown'],
+    ]);
+  });
+
+  it.each([...TEXT_EDITS, ...TEXT_READS])(
+    '%s on the active PDF, from the read that named it',
+    async (...cell) => {
+      const vault = installNoteVault({ [PDF]: bytes }, { active: PDF });
+      await expectNotText(vault, cell, { type: 'active' }, PDF);
+      expect(vault.log).toEqual(['GET /active/']);
+    },
+  );
+
+  it.each(TEXT_EDITS)('%s on a note in an older encoding', async (...cell) => {
+    const vault = installNoteVault({ 'a.md': FILES['legacy.md'].bytes });
+    await expectNotText(vault, cell, { type: 'path', path: 'a.md' }, 'a.md');
+  });
+
+  it('is not asked of a call that takes any file', async () => {
+    const vault = installNoteVault({ [PDF]: bytes, 'Papers/pic.png': FILES['pic.png'].bytes });
+    const target = { type: 'path', path: PDF } as const;
+    const open = await runToolContract(obsidianOpenInUi, { path: PDF });
+    expect(open.isError).toBeFalsy();
+    expect(vault.bytes(PDF)).toEqual(bytes);
+    const write = await runToolContract(obsidianWriteNote, {
+      target,
+      content: 'text now\n',
+      overwrite: true,
+    });
+    expect(write.isError).toBeFalsy();
+    expect(vault.text(PDF)).toBe('text now\n');
+    const remove = await runToolContract(obsidianDeleteNote, {
+      target: { type: 'path', path: 'Papers/pic.png' },
+    });
+    expect(remove.isError).toBeFalsy();
+    expect(vault.bytes('Papers/pic.png')).toBeUndefined();
+  });
+});
+
+describe('not_markdown reaches every call that would add a YAML block or a tag', () => {
+  const property = { section: { type: 'frontmatter', target: 'k' }, content: 'x' };
+  const ADDS: TargetCell[] = [
+    ['set a property', obsidianManageFrontmatter, { operation: 'set', key: 'k', value: 1 }],
+    ...(['frontmatter', 'inline', 'both'] as const).map(
+      (location): TargetCell => [
+        `add a tag, ${location}`,
+        obsidianManageTags,
+        { operation: 'add', tags: ['x'], location },
+      ],
+    ),
+    [
+      'patch a property, creating it',
+      obsidianPatchNote,
+      { ...property, operation: 'replace', patchOptions: { createTargetIfMissing: true } },
+    ],
+    [
+      'append to a property, creating it',
+      obsidianAppendToNote,
+      { ...property, createTargetIfMissing: true },
+    ],
+  ];
+  const writes = (vault: NoteVault) =>
+    vault.requests.filter((r) => r.method !== 'GET' && r.method !== 'HEAD');
+
+  it.each(ADDS)('%s', async (_name, tool, input) => {
+    const vault = installNoteVault({ 'board.canvas': '{"nodes":[]}' });
+    const { error, text } = await denialOf(tool, {
+      ...input,
+      target: { type: 'path', path: 'board.canvas' },
+    });
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        path: 'board.canvas',
+        reason: 'not_markdown',
+        recovery: { hint: declaredRecovery(tool, 'not_markdown') },
+      },
+    });
+    expect(text).toContain('is not a Markdown file');
+    expect(vault.text('board.canvas')).toBe('{"nodes":[]}');
+    expect(writes(vault)).toEqual([]);
+  });
+
+  it.each(ADDS)(
+    '%s goes through on .mdx, and on a text file with a YAML block',
+    async (_name, tool, input) => {
+      for (const [path, content] of [
+        ['page.mdx', '# Hi\n'],
+        ['page.txt', '---\nz: 1\n---\n# Hi\n'],
+      ] as const) {
+        const vault = installNoteVault({ [path]: content });
+        const res = await runToolContract(tool, { ...input, target: { type: 'path', path } });
+        expect(res.isError, path).toBeFalsy();
+        expect(writes(vault), path).toHaveLength(1);
+      }
+    },
+  );
 });
 
 /** The note every `active` / `periodic` target resolves to in the cells below. */

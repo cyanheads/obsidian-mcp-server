@@ -18,6 +18,7 @@ import { obsidianDeleteNote } from '@/mcp-server/tools/definitions/obsidian-dele
 import { obsidianGetNote } from '@/mcp-server/tools/definitions/obsidian-get-note.tool.js';
 import { obsidianManageFrontmatter } from '@/mcp-server/tools/definitions/obsidian-manage-frontmatter.tool.js';
 import { obsidianManageTags } from '@/mcp-server/tools/definitions/obsidian-manage-tags.tool.js';
+import { obsidianMoveNote } from '@/mcp-server/tools/definitions/obsidian-move-note.tool.js';
 import { obsidianPatchNote } from '@/mcp-server/tools/definitions/obsidian-patch-note.tool.js';
 import { obsidianReplaceInNote } from '@/mcp-server/tools/definitions/obsidian-replace-in-note.tool.js';
 import { obsidianWriteNote } from '@/mcp-server/tools/definitions/obsidian-write-note.tool.js';
@@ -62,7 +63,7 @@ const daily = { target: { type: 'periodic', period: 'daily' } } as const;
 interface Cell {
   /** Minimal valid input carrying a periodic target — the shortest route upstream. */
   input: Record<string, unknown>;
-  /** Type-erased — the matrix spans eight unrelated input/output shapes. */
+  /** Type-erased — the matrix spans unrelated input/output shapes. */
   tool: AnyToolDefinition;
 }
 
@@ -86,6 +87,7 @@ const MATRIX: Cell[] = [
   { tool: obsidianManageFrontmatter, input: { ...daily, operation: 'get', key: 'status' } },
   { tool: obsidianManageTags, input: { ...daily, operation: 'list' } },
   { tool: obsidianDeleteNote, input: daily },
+  { tool: obsidianMoveNote, input: { ...daily, destination: 'Archive/' } },
 ];
 
 /** The recovery sentence this tool's contract advertises for `reason`. */

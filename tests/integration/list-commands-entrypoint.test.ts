@@ -2,6 +2,7 @@
  * @fileoverview Entry-point integration tests for obsidian_list_commands:
  * `disabledTool()` gating under `OBSIDIAN_ENABLE_COMMANDS` / `OBSIDIAN_READ_ONLY`
  * and `OBSIDIAN_CLAMP_LIMITS` schema wiring through `src/index.ts` over stdio.
+ * Also which path-policy variables withhold obsidian_move_note.
  * @module tests/integration/list-commands-entrypoint.test
  */
 
@@ -185,5 +186,30 @@ describe('obsidian_list_commands / entry-point disabledTool gating and clampLimi
     expect(tool).toBeDefined();
     expect(tool?.inputSchema?.properties?.limit?.maximum).toBe(Number.MAX_SAFE_INTEGER);
     expect(tool?.inputSchema?.properties?.limit?.default).toBe(200);
+  });
+
+  const NO_POLICY = {
+    OBSIDIAN_READ_ONLY: 'false',
+    OBSIDIAN_READ_PATHS: '',
+    OBSIDIAN_WRITE_PATHS: '',
+    OBSIDIAN_DENY_PATHS: '',
+  };
+
+  it('offers obsidian_move_note without a path policy', async () => {
+    const tools = await listToolsFromEntrypoint(NO_POLICY);
+    expect(tools.map((t) => t.name)).toContain('obsidian_move_note');
+  });
+
+  it.each([
+    ['OBSIDIAN_READ_ONLY', 'true'],
+    ['OBSIDIAN_READ_PATHS', 'work'],
+    ['OBSIDIAN_WRITE_PATHS', 'work'],
+    ['OBSIDIAN_DENY_PATHS', 'private'],
+  ])('withholds obsidian_move_note when %s=%s', async (variable, value) => {
+    const names = (await listToolsFromEntrypoint({ ...NO_POLICY, [variable]: value })).map(
+      (t) => t.name,
+    );
+    expect(names).toContain('obsidian_get_note');
+    expect(names).not.toContain('obsidian_move_note');
   });
 });

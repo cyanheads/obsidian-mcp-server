@@ -16,6 +16,8 @@
  * `obsidian_delete_note` is exposed as a factory (`buildDeleteNoteTool`)
  * because its description and confirmation round follow
  * `OBSIDIAN_DELETE_ELICITATION`, which the entry point reads.
+ * `obsidian_move_note` is exposed as a factory (`buildMoveNoteTool`) because
+ * it is disabled under a path list as well as under `OBSIDIAN_READ_ONLY`.
  * @module mcp-server/tools/definitions/index
  */
 
@@ -33,6 +35,7 @@ export { buildDeleteNoteTool } from './obsidian-delete-note.tool.js';
 export { buildListCommandsTool } from './obsidian-list-commands.tool.js';
 export { buildListNotesTool } from './obsidian-list-notes.tool.js';
 export { buildListTagsTool } from './obsidian-list-tags.tool.js';
+export { buildMoveNoteTool } from './obsidian-move-note.tool.js';
 export {
   buildSearchNotesTool,
   type OmnisearchAvailability,
@@ -58,7 +61,8 @@ export const readToolDefinitions = [obsidianGetNote, obsidianOpenInUi];
 /**
  * Write tools — wrapped with `disabledTool()` when `OBSIDIAN_READ_ONLY=true`.
  * `obsidian_delete_note` joins this set in the entry point, built via
- * `buildDeleteNoteTool`.
+ * `buildDeleteNoteTool`. `obsidian_move_note` is registered beside it:
+ * `buildMoveNoteTool` settles for itself when it is disabled.
  */
 export const writeToolDefinitions = [
   obsidianWriteNote,

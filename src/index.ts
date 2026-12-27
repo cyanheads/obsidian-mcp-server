@@ -19,6 +19,7 @@ import {
   buildListCommandsTool,
   buildListNotesTool,
   buildListTagsTool,
+  buildMoveNoteTool,
   buildSearchNotesTool,
   commandToolDefinitions,
   type OmnisearchAvailability,
@@ -96,6 +97,7 @@ const tools = [
   listTagsTool,
   searchNotesTool,
   ...writeTools,
+  buildMoveNoteTool(config),
   ...commandTools,
 ];
 
