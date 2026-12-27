@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [3.11.0](changelog/3.11.x/3.11.0.md) — 2026-12-26 · ⚠️ Breaking · 🛡️ Security
 
-New obsidian_move_note tool, backlinks, and rename and delete for headings, blocks, and properties. Parallel edits to one note all land, property edits touch only their own lines, binary and non-UTF-8 files are refused instead of damaged, and deny paths cover every spelling.
+New obsidian_move_note tool, backlinks, and rename and delete for headings, blocks, and properties. Parallel edits to one note all land, property edits touch only their own lines, binary and non-UTF-8 files are refused instead of damaged, and deny paths match across letter case, accent encoding, and no-break spaces.
 
 ## [3.10.1](changelog/3.10.x/3.10.1.md) — 2026-12-15
 
