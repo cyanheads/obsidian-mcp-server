@@ -15,6 +15,7 @@ import {
   buildListNotesTool,
   obsidianListNotes,
 } from '@/mcp-server/tools/definitions/obsidian-list-notes.tool.js';
+import { obsidianSearchNotes } from '@/mcp-server/tools/definitions/obsidian-search-notes.tool.js';
 import {
   type ObsidianFetch,
   ObsidianService,
@@ -23,6 +24,7 @@ import {
 import {
   contractErrorOf,
   expectLinearCost,
+  jsonLogicVault,
   makeTestConfig,
   mockResponse,
   setupHarness,
@@ -669,6 +671,24 @@ function installVault(
   const service = new ObsidianService(makeTestConfig(config), fetchImpl);
   setObsidianService(service);
   return { listed, service };
+}
+
+/**
+ * Folder listings of a vault holding `paths`, as the Local REST API returns
+ * them: unique child names, folders with a trailing `/`, in JavaScript's
+ * default sort order. A folder holding no file has no listing.
+ */
+function listingsOf(paths: Iterable<string>): Record<string, string[]> {
+  const children = new Map<string, Set<string>>();
+  for (const path of paths) {
+    const segments = path.split('/');
+    for (let i = 0; i < segments.length; i++) {
+      const dir = segments.slice(0, i).join('/');
+      const name = `${segments[i]}${i < segments.length - 1 ? '/' : ''}`;
+      children.set(dir, (children.get(dir) ?? new Set()).add(name));
+    }
+  }
+  return Object.fromEntries([...children].map(([dir, names]) => [dir, [...names].sort()]));
 }
 
 describe('obsidian_list_notes / #180 paging, cursors, clamping, and call-budget early stop', () => {
@@ -1405,19 +1425,18 @@ describe('obsidian_list_notes / #187 compact cursors, walk cache, and backslash 
     ).toEqual(['c.md', 'd.md']);
     expect(shifted.listed).toEqual(['']);
 
-    // Mutation on cache miss — `after` ('b.md') deleted: falls back to Math.min(i, filtered.length).
+    // Mutation on cache miss — `after` ('b.md') deleted: resumes at the first name greater than it.
     const deleted = installVault({ '': ['a.md', 'c.md', 'd.md', 'e.md'] });
     const afterDelete = await runToolContract(obsidianListNotes, {
       depth: 1,
       limit: 5,
       cursor: c1,
     });
-    // i=2, filtered=['a.md','c.md','d.md','e.md'] -> resumes at index 2 ('d.md', 'e.md').
     expect(
       (afterDelete.structuredContent as { entries: Array<{ path: string }> }).entries.map(
         (e) => e.path,
       ),
-    ).toEqual(['d.md', 'e.md']);
+    ).toEqual(['c.md', 'd.md', 'e.md']);
     expect(deleted.listed).toEqual(['']);
   });
 
@@ -1793,4 +1812,467 @@ describe('obsidian_list_notes / #198 extension normalization and validation', ()
       },
     );
   }, 0);
+});
+
+describe('obsidian_list_notes / #200 resuming after the last returned entry is gone', () => {
+  afterEach(() => {
+    setObsidianService(undefined);
+  });
+
+  interface Page {
+    cursor: string | undefined;
+    paths: string[];
+  }
+
+  async function page(input: Record<string, unknown>): Promise<Page> {
+    const res = await runToolContract(obsidianListNotes, input);
+    expect(res.isError, JSON.stringify(res.structuredContent)).toBeFalsy();
+    const s = res.structuredContent as { entries: Array<{ path: string }>; nextCursor?: string };
+    return { cursor: s.nextCursor, paths: s.entries.map((e) => e.path) };
+  }
+
+  /**
+   * Page through `files` to the end, applying `change` once, after page 1. Each
+   * page runs on a new service, which holds no stored walk, as after a restart
+   * or an expired walk cache.
+   */
+  async function pageToEnd(
+    files: readonly string[],
+    input: Record<string, unknown>,
+    change: (vault: Set<string>) => void,
+    config: Partial<ServerConfig> = {},
+  ): Promise<string[][]> {
+    const vault = new Set(files);
+    installVault(listingsOf(vault), config);
+    const first = await page(input);
+    const pages = [first.paths];
+    change(vault);
+    let { cursor } = first;
+    while (cursor !== undefined) {
+      expect(pages.length, 'the walk ends').toBeLessThan(50);
+      installVault(listingsOf(vault), config);
+      const next = await page({ ...input, cursor });
+      pages.push(next.paths);
+      ({ cursor } = next);
+    }
+    return pages;
+  }
+
+  /** Delete each path: a note, or a folder with everything in it. */
+  const remove =
+    (...paths: string[]) =>
+    (vault: Set<string>) => {
+      for (const file of [...vault]) {
+        if (paths.some((p) => file === p || file.startsWith(`${p}/`))) vault.delete(file);
+      }
+    };
+
+  /** `Inbox/n<from>.md` to `Inbox/n<to>.md`, zero-padded to two digits. */
+  const notes = (from: number, to: number) =>
+    Array.from(
+      { length: to - from + 1 },
+      (_, i) => `Inbox/n${String(from + i).padStart(2, '0')}.md`,
+    );
+
+  const INBOX = { path: 'Inbox', depth: 1, limit: 10 };
+
+  it.each<[string, (vault: Set<string>) => void, string[][]]>([
+    ['every returned note', remove(...notes(1, 10)), [notes(11, 20), notes(21, 30)]],
+    ['only the last returned note', remove('Inbox/n10.md'), [notes(11, 20), notes(21, 30)]],
+    [
+      'the last returned note and the next one',
+      remove('Inbox/n10.md', 'Inbox/n11.md'),
+      [notes(12, 21), notes(22, 30)],
+    ],
+    ['every note but the last', remove(...notes(1, 29)), [notes(30, 30)]],
+    ['every note from the last returned one on', remove(...notes(10, 30)), [[]]],
+  ])('lists each remaining note once after deleting %s', async (_label, change, rest) => {
+    expect(await pageToEnd(notes(1, 30), INBOX, change)).toEqual([notes(1, 10), ...rest]);
+  });
+
+  it('repeats nothing when entries are added before a deleted resume point', async () => {
+    const pages = await pageToEnd(notes(1, 30), INBOX, (vault) => {
+      remove('Inbox/n10.md')(vault);
+      for (let i = 0; i < 15; i++) vault.add(`Inbox/a${i}.md`);
+    });
+    expect(pages).toEqual([notes(1, 10), notes(11, 20), notes(21, 30)]);
+  });
+
+  it('lists a renamed entry again only when its new name sorts after the resume point', async () => {
+    const renameTo = (name: string) => (vault: Set<string>) => {
+      vault.delete('b.md');
+      vault.add(name);
+    };
+    const files = ['a.md', 'b.md', 'c.md'];
+    expect(await pageToEnd(files, { depth: 1, limit: 2 }, renameTo('z.md'))).toEqual([
+      ['a.md', 'b.md'],
+      ['c.md', 'z.md'],
+    ]);
+    expect(await pageToEnd(files, { depth: 1, limit: 2 }, renameTo('A.md'))).toEqual([
+      ['a.md', 'b.md'],
+      ['c.md'],
+    ]);
+  });
+
+  it('applies the same rule under nameRegex, extension, a read scope, and a deny list', async () => {
+    const mixed = [...notes(1, 30), 'Inbox/n10.pdf', 'Inbox/n11.pdf', 'Inbox/x.md', 'Secret/s.md'];
+    const expected = [notes(1, 10), notes(11, 20), notes(21, 30)];
+    const filtered = { ...INBOX, nameRegex: '^n', extension: 'md' };
+    const change = remove(...notes(1, 10));
+    expect(await pageToEnd(mixed, filtered, change)).toEqual(expected);
+    expect(await pageToEnd(mixed, filtered, change, { readPaths: ['inbox'] })).toEqual(expected);
+    // A denied note that sorts right after the deleted one is passed over, not listed.
+    expect(
+      await pageToEnd(mixed, filtered, change, { denyPaths: ['inbox/n11.md', 'secret'] }),
+    ).toEqual([notes(1, 10), notes(12, 21), notes(22, 30)]);
+  });
+
+  describe('in a folder tree', () => {
+    const TREE = [
+      'T/Alpha/One/a.md',
+      'T/Alpha/One/b.md',
+      'T/Alpha/One/c.md',
+      'T/Alpha/Two/d.md',
+      'T/Beta/e.md',
+      'T/z.md',
+    ];
+
+    it('continues at the next sibling folder after deleting a returned one', async () => {
+      // Page 1 ends on the last note in Alpha; the parent's own resume point is the deleted folder.
+      const files = ['T/Alpha/a.md', 'T/Beta/b.md', 'T/Gamma/c.md', 'T/z.md'];
+      expect(await pageToEnd(files, { path: 'T', depth: 2, limit: 2 }, remove('T/Alpha'))).toEqual([
+        ['T/Alpha', 'T/Alpha/a.md'],
+        ['T/Beta', 'T/Beta/b.md'],
+        ['T/Gamma', 'T/Gamma/c.md'],
+        ['T/z.md'],
+      ]);
+    });
+
+    it.each<[string, string[], string[]]>([
+      [
+        'the open folder',
+        ['T/Alpha/One'],
+        ['T/Alpha/Two', 'T/Alpha/Two/d.md', 'T/Beta', 'T/Beta/e.md', 'T/z.md'],
+      ],
+      ['its parent folder', ['T/Alpha'], ['T/Beta', 'T/Beta/e.md', 'T/z.md']],
+      [
+        'the last returned note',
+        ['T/Alpha/One/a.md'],
+        [
+          'T/Alpha/One/b.md',
+          'T/Alpha/One/c.md',
+          'T/Alpha/Two',
+          'T/Alpha/Two/d.md',
+          'T/Beta',
+          'T/Beta/e.md',
+          'T/z.md',
+        ],
+      ],
+      ['the open folder and the next two', ['T/Alpha/One', 'T/Alpha/Two', 'T/Beta'], ['T/z.md']],
+    ])('continues three levels down after deleting %s', async (_label, gone, rest) => {
+      const pages = await pageToEnd(TREE, { path: 'T', depth: 3, limit: 3 }, remove(...gone));
+      expect(pages[0]).toEqual(['T/Alpha', 'T/Alpha/One', 'T/Alpha/One/a.md']);
+      expect(pages.slice(1).flat()).toEqual(rest);
+    });
+
+    it('continues past a folder deleted before it was opened', async () => {
+      const pages = await pageToEnd(
+        ['T/Alpha/a.md', 'T/Beta/b.md', 'T/z.md'],
+        { path: 'T', depth: 2, limit: 1 },
+        remove('T/Alpha'),
+      );
+      expect(pages).toEqual([['T/Alpha'], ['T/Beta'], ['T/Beta/b.md'], ['T/z.md']]);
+    });
+  });
+
+  it('orders mixed-case, non-ASCII, and file-beside-folder names as the listing does', async () => {
+    // Code-unit order: `x-1/` < `x.md` < `x/` < `x0.md`, and an emoji below U+FFEE.
+    const ordered = [
+      'A.md',
+      'B.md',
+      'Z',
+      'a.md',
+      'b.md',
+      'x-1',
+      'x.md',
+      'x',
+      'x0.md',
+      'é.md',
+      '日本.md',
+      '😀.md',
+      '\uffee.md',
+    ];
+    const files = ordered.map((name) => (name.endsWith('.md') ? name : `${name}/in.md`));
+    for (let cut = 1; cut < ordered.length; cut++) {
+      const last = ordered[cut - 1] as string;
+      const pages = await pageToEnd(files, { depth: 1, limit: cut }, remove(last));
+      expect(pages.flat(), `deleted ${last}`).toEqual(ordered);
+    }
+  });
+
+  it('resumes a cursor issued by 3.10.1, wherever its stored position points', async () => {
+    const issued = {
+      offset: 2,
+      limit: 2,
+      tool: 'list_notes',
+      root: '',
+      depth: 1,
+      walk: 'expired-walk',
+    };
+    for (const i of [1, 2, 999]) {
+      installVault({ '': ['a.md', 'c.md', 'd.md', 'e.md'] });
+      const cursor = encodeCursor({ ...issued, frames: [{ d: '', dp: 1, i, after: 'b.md' }] });
+      expect((await page({ depth: 1, limit: 5, cursor })).paths, `i=${i}`).toEqual([
+        'c.md',
+        'd.md',
+        'e.md',
+      ]);
+    }
+  });
+
+  it('makes no listing request while the walk is still stored', async () => {
+    const vault = listingsOf(notes(1, 30));
+    const { listed } = installVault(vault);
+    const first = await page(INBOX);
+    vault.Inbox = notes(11, 30).map((path) => path.slice('Inbox/'.length));
+    const second = await page({ ...INBOX, cursor: first.cursor });
+    expect(second.paths).toEqual(notes(11, 20));
+    expect(listed).toEqual(['Inbox']);
+  });
+});
+
+describe('obsidian_list_notes / #214 folders nameRegex skipped', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    setObsidianService(undefined);
+  });
+
+  const EMPTY = 'The directory is empty or no entries matched the active filters.';
+  const SEARCH_INSTEAD =
+    ' To match notes by name at any depth across the whole vault, use `obsidian_search_notes` in `jsonlogic` mode: `{"regexp": ["(^|/)Meeting[^/]*\\\\.md$", {"var": "path"}]}` as `logic` finds notes whose names start with `Meeting`.';
+  const skipped = (count: number) =>
+    count === 1
+      ? `\`nameRegex\` skipped 1 folder on this page whose own name doesn't match it, so notes inside it aren't listed.${SEARCH_INSTEAD}`
+      : `\`nameRegex\` skipped ${count} folders on this page whose own names don't match it, so notes inside them aren't listed.${SEARCH_INSTEAD}`;
+
+  const FILES = [
+    'V/Meeting root.md',
+    'V/Meetings/Meeting 3.md',
+    'V/Meetings/Old/Meeting 4.md',
+    'V/Meetings/Raw/x.md',
+    'V/Secret/Meeting s.md',
+    'V/Work/Deep/Meeting 2.md',
+    'V/Work/Meeting 1.md',
+  ];
+
+  interface Listed {
+    content: string;
+    cursor: string | undefined;
+    notice: string | undefined;
+    paths: string[];
+  }
+
+  async function list(input: Record<string, unknown>): Promise<Listed> {
+    const res = await runToolContract(obsidianListNotes, { path: 'V', ...input });
+    expect(res.isError, JSON.stringify(res.structuredContent)).toBeFalsy();
+    const s = res.structuredContent as {
+      entries: Array<{ path: string }>;
+      nextCursor?: string;
+      notice?: string;
+    };
+    return {
+      content: res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'),
+      cursor: s.nextCursor,
+      notice: s.notice,
+      paths: s.entries.map((e) => e.path),
+    };
+  }
+
+  it('counts the skipped folders beside a match, on both wire surfaces', async () => {
+    const { listed } = installVault(listingsOf(FILES));
+    const out = await list({ nameRegex: '^Meeting.*\\.md$', depth: 5 });
+    expect(out.paths).toEqual(['V/Meeting root.md']);
+    expect(out.notice).toBe(skipped(3));
+    expect(out.content).toContain(skipped(3));
+    expect(listed).toEqual(['V']);
+  });
+
+  it('follows the empty-result text when nothing matched', async () => {
+    installVault(listingsOf(FILES));
+    const out = await list({ nameRegex: '^zzz', depth: 5 });
+    expect(out.paths).toEqual([]);
+    expect(out.notice).toBe(`${EMPTY} ${skipped(3)}`);
+  });
+
+  it('writes one skipped folder in the singular', async () => {
+    installVault(listingsOf(['V/a.md', 'V/Work/b.md']));
+    expect((await list({ nameRegex: '^a' })).notice).toBe(skipped(1));
+  });
+
+  it.each(['png', '.JSON', 'mdx'])(
+    'offers no search, which finds notes only, for `extension: "%s"`',
+    async (extension) => {
+      installVault(listingsOf([...FILES, 'V/Work/Meeting.png']));
+      const out = await list({ nameRegex: '^Meeting', depth: 5, extension });
+      expect(out.notice).toMatch(
+        /`nameRegex` skipped \d folders on this page whose own names don't match it, so files inside them aren't listed\. To reach them, list those folders by `path`, or use a `nameRegex` that matches their names too\.$/,
+      );
+    },
+  );
+
+  it.each(['md', '.MD'])('keeps the search for `extension: "%s"`', async (extension) => {
+    installVault(listingsOf(FILES));
+    expect((await list({ nameRegex: '^zzz', depth: 5, extension })).notice).toBe(
+      `${EMPTY} ${skipped(3)}`,
+    );
+  });
+
+  it('adds up every folder level the walk entered, below the depth limit only', async () => {
+    installVault(listingsOf(FILES));
+    // V skips Secret/ and Work/; V/Meetings skips Old/ and Raw/ only when the walk could enter them.
+    const at = async (depth: number) => (await list({ nameRegex: '^Meeting', depth })).notice;
+    expect(await at(1)).toBeUndefined();
+    expect(await at(2)).toBe(skipped(2));
+    expect(await at(3)).toBe(skipped(4));
+  });
+
+  it('says nothing when no folder was skipped', async () => {
+    installVault(listingsOf(FILES));
+    expect((await list({ depth: 5 })).notice).toBeUndefined();
+    expect((await list({ depth: 5, extension: 'pdf' })).notice).toBeUndefined();
+    expect((await list({ depth: 5, nameRegex: '' })).notice).toBeUndefined();
+    // Files that fail the pattern aren't folders.
+    expect((await list({ path: 'V/Work/Deep', depth: 5, nameRegex: '^zzz' })).notice).toBe(EMPTY);
+  });
+
+  it('counts a folder listing on the page that fetched it, and again once the stored walk is lost', async () => {
+    const input = { nameRegex: '^Meeting', depth: 2, limit: 1 };
+    const { listed } = installVault(listingsOf(FILES));
+    const first = await list(input);
+    expect(first.paths).toEqual(['V/Meeting root.md']);
+    expect(first.notice).toMatch(/^Walk paused at `limit` \(1\) entries\./);
+    expect(first.notice?.endsWith(` ${skipped(2)}`)).toBe(true);
+
+    // Served from the stored listing: V isn't fetched, so it isn't counted.
+    const second = await list({ ...input, cursor: first.cursor });
+    expect(second.paths).toEqual(['V/Meetings']);
+    expect(second.notice).toMatch(/^Walk paused at `limit` \(1\) entries\./);
+    expect(second.notice).not.toContain('skipped');
+    expect(listed).toEqual(['V']);
+
+    installVault(listingsOf(FILES));
+    const relisted = await list({ ...input, cursor: first.cursor });
+    expect(relisted.paths).toEqual(second.paths);
+    expect(relisted.notice).toBe(`${second.notice} ${skipped(2)}`);
+  });
+
+  it('counts only what a continuation page newly lists', async () => {
+    const input = { nameRegex: '^Meeting', depth: 3, limit: 2 };
+    installVault(listingsOf(FILES));
+    const first = await list(input);
+    expect(first.paths).toEqual(['V/Meeting root.md', 'V/Meetings']);
+    expect(first.notice?.endsWith(` ${skipped(2)}`)).toBe(true);
+    const second = await list({ ...input, cursor: first.cursor });
+    expect(second.paths).toEqual(['V/Meetings/Meeting 3.md']);
+    expect(second.notice).toBe(skipped(2));
+  });
+
+  it('comes after the clamp and limit notices when all three fire', async () => {
+    const names = Array.from({ length: 10_001 }, (_, i) => `V/n${String(i).padStart(5, '0')}.md`);
+    installVault(listingsOf([...names, 'V/Work/a.md']));
+    const { notice } = await list({ nameRegex: '^n', limit: 10_001 });
+    expect(notice).toBe(
+      `Requested \`limit\` (10001) exceeds the 10000 maximum; clamped to 10000. Walk paused at the maximum \`limit\` (10000) entries. Pass \`nextCursor\` for the next page, narrow with \`path\` / \`extension\` / \`nameRegex\`, or lower \`depth\`. ${skipped(1)}`,
+    );
+  });
+
+  it('comes after the call-budget notice', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse('2026-12-26T00:00:00Z'));
+    // Two 21 s listings leave 3 s of the 45 s budget, under the 5 s reserve.
+    installVault(
+      listingsOf(['V/M1/a.md', 'V/M1/Sub/b.md', 'V/M2/c.md', 'V/Work/d.md']),
+      { requestTimeoutMs: 30_000 },
+      () => {
+        vi.advanceTimersByTime(21_000);
+      },
+    );
+    const { notice, paths } = await list({ nameRegex: '^(M|a)', depth: 3 });
+    expect(paths).toEqual(['V/M1', 'V/M1/a.md', 'V/M2']);
+    expect(notice).toMatch(/^Walk paused before the 45 s call budget ran out\./);
+    expect(notice?.endsWith(` ${skipped(2)}`)).toBe(true);
+  });
+
+  it('gives the same notice whether or not a hidden folder exists', async () => {
+    const withoutSecret = FILES.filter((path) => !path.startsWith('V/Secret/'));
+    const input = { nameRegex: '^zzz', depth: 5 };
+    for (const files of [FILES, withoutSecret]) {
+      // Denied: Meetings/ and Work/ remain.
+      installVault(listingsOf(files), { denyPaths: ['v/secret'] });
+      const denied = await list(input);
+      expect(denied.notice).toBe(`${EMPTY} ${skipped(2)}`);
+      expect(denied.content).not.toContain('Secret');
+
+      // Outside the read scope: only Work/, the folder on the way to it, is listed.
+      installVault(listingsOf(files), { readPaths: ['v/work/deep'] });
+      const scoped = await list(input);
+      expect(scoped.notice).toBe(`${EMPTY} ${skipped(1)}`);
+      expect(scoped.content).not.toMatch(/Secret|Meetings/);
+    }
+  });
+
+  it('prints a search that runs as written and returns readable notes only', async () => {
+    installVault(listingsOf(FILES));
+    const { content } = await list({ nameRegex: '^Meeting.*\\.md$', depth: 5 });
+    const printed = /`(\{"regexp": .*?\]\})`/.exec(content)?.[1];
+    expect(printed).toBeDefined();
+    const logic: unknown = JSON.parse(printed as string);
+
+    const vault = [...FILES, 'V/Pre Meeting.md', 'Meeting top.md', 'V/Meeting dir/x.md'];
+    const found = async (config: Partial<ServerConfig>) => {
+      const { fetchImpl } = jsonLogicVault(vault.map((path) => ({ path })));
+      setObsidianService(new ObsidianService(makeTestConfig(config), fetchImpl));
+      const res = await runToolContract(obsidianSearchNotes, {
+        mode: 'jsonlogic',
+        logic: logic as Record<string, unknown>,
+      });
+      expect(res.isError, JSON.stringify(res.structuredContent)).toBeFalsy();
+      const { result } = res.structuredContent as {
+        result: { hits: Array<{ filename: string }> };
+      };
+      return result.hits.map((hit) => hit.filename).sort();
+    };
+    expect(await found({})).toEqual([
+      'Meeting top.md',
+      'V/Meeting root.md',
+      'V/Meetings/Meeting 3.md',
+      'V/Meetings/Old/Meeting 4.md',
+      'V/Secret/Meeting s.md',
+      'V/Work/Deep/Meeting 2.md',
+      'V/Work/Meeting 1.md',
+    ]);
+    expect(await found({ denyPaths: ['v/secret', 'v/work/deep'] })).toEqual([
+      'Meeting top.md',
+      'V/Meeting root.md',
+      'V/Meetings/Meeting 3.md',
+      'V/Meetings/Old/Meeting 4.md',
+      'V/Work/Meeting 1.md',
+    ]);
+    expect(await found({ readPaths: ['v/work'] })).toEqual([
+      'V/Work/Deep/Meeting 2.md',
+      'V/Work/Meeting 1.md',
+    ]);
+  });
+
+  it('suggests a recovery pattern that enters the folders it names', async () => {
+    for (const nameRegex of ['[', '(a+)+$']) {
+      const { data } = await contractErrorOf(obsidianListNotes, { nameRegex });
+      expect(data).toHaveProperty('recovery.hint', expect.stringContaining('(e.g. `^Project`)'));
+      installVault(listingsOf(['V/Projects/Project plan.md', 'V/a.md']));
+      expect((await list({ nameRegex: '^Project' })).paths).toEqual([
+        'V/Projects',
+        'V/Projects/Project plan.md',
+      ]);
+    }
+  });
 });

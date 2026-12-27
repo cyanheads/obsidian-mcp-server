@@ -40,6 +40,7 @@ import {
 } from '@/services/obsidian/obsidian-service.js';
 import { composeNotices, invalidCursorError, limitSchema, resolveLimit } from './_shared/limit.js';
 import { inlineCode } from './_shared/markdown.js';
+import { hasTraversalSegment } from './_shared/note-path.js';
 import { nameRegexSafetyIssue } from './_shared/regex-safety.js';
 
 const DEFAULT_DEPTH = 2;
@@ -241,7 +242,7 @@ export function buildListNotesTool({ clampLimits = true }: { clampLimits?: boole
         .string()
         .optional()
         .describe(
-          'Guidance when the walk paused at `limit` or the call budget, when `limit` was clamped, or when no entries matched.',
+          'Guidance when the walk paused at `limit` or the call budget, when `limit` was clamped, when no entries matched, or when `nameRegex` skipped folders.',
         ),
     },
     auth: ['tool:obsidian_list_notes:read'],
@@ -258,14 +259,14 @@ export function buildListNotesTool({ clampLimits = true }: { clampLimits?: boole
         code: JsonRpcErrorCode.ValidationError,
         when: 'The supplied `nameRegex` is not a valid ECMAScript regex.',
         recovery:
-          'Use a valid ECMAScript regex (e.g. `^Project.*\\.md$`), or omit nameRegex to disable filtering.',
+          'Use a valid ECMAScript regex (e.g. `^Project`), or omit nameRegex to disable filtering.',
       },
       {
         reason: 'regex_unsafe',
         code: JsonRpcErrorCode.ValidationError,
         when: 'The supplied `nameRegex` is well-formed but exceeds the 256-character limit or contains nested quantifiers known to cause catastrophic backtracking.',
         recovery:
-          'Avoid nested quantifiers like `(a+)+` or `(.*)*`. Use a simpler pattern (e.g. `^Project.*\\.md$`), or omit nameRegex to disable filtering.',
+          'Avoid nested quantifiers like `(a+)+` or `(.*)*`. Use a simpler pattern (e.g. `^Project`), or omit nameRegex to disable filtering.',
       },
       {
         reason: 'invalid_cursor',
@@ -420,7 +421,11 @@ export function buildListNotesTool({ clampLimits = true }: { clampLimits?: boole
             ? 'No more entries matched on this page.'
             : 'The directory is empty or no entries matched the active filters.'
           : undefined;
-      const notice = composeNotices(clampNotice, bodyNotice);
+      const notice = composeNotices(
+        clampNotice,
+        bodyNotice,
+        skippedFoldersNotice(walk.skippedFolders, ext),
+      );
       if (notice) ctx.enrich.notice(notice);
 
       return {
@@ -515,6 +520,25 @@ function buildExcluded(
   return undefined;
 }
 
+/**
+ * Notice for the folders `nameRegex` kept the walk out of, `undefined` when there
+ * were none. The search it offers finds notes only, so a listing of files with
+ * another extension isn't sent there.
+ */
+function skippedFoldersNotice(count: number, ext: string | undefined): string | undefined {
+  if (count === 0) return undefined;
+  const notes = ext === undefined || ext === '.md';
+  const files = notes ? 'notes' : 'files';
+  const skipped =
+    count === 1
+      ? `1 folder on this page whose own name doesn't match it, so ${files} inside it aren't listed`
+      : `${count} folders on this page whose own names don't match it, so ${files} inside them aren't listed`;
+  if (!notes) {
+    return `\`nameRegex\` skipped ${skipped}. To reach them, list those folders by \`path\`, or use a \`nameRegex\` that matches their names too.`;
+  }
+  return `\`nameRegex\` skipped ${skipped}. To match notes by name at any depth across the whole vault, use \`obsidian_search_notes\` in \`jsonlogic\` mode: \`{"regexp": ["(^|/)Meeting[^/]*\\\\.md$", {"var": "path"}]}\` as \`logic\` finds notes whose names start with \`Meeting\`.`;
+}
+
 function matchesWalkFilters(raw: string, opts: WalkOpts): boolean {
   const isDir = raw.endsWith('/');
   const name = isDir ? raw.slice(0, -1) : raw;
@@ -524,10 +548,13 @@ function matchesWalkFilters(raw: string, opts: WalkOpts): boolean {
 }
 
 /**
- * Locate the next entry index in `filtered` strictly after `after`.
- * Fast-paths O(1) when the listing is unchanged (`filtered[index - 1] === after`),
- * falls back to scanning for `after` if earlier entries shifted, and clamps to
- * `Math.min(index, filtered.length)` if `after` was removed between pages.
+ * Locate the index of the first entry in `filtered` not yet returned, given
+ * that `after` was the last one returned. Fast-paths O(1) when the listing is
+ * unchanged (`filtered[index - 1] === after`) and scans for `after` when
+ * earlier entries shifted. When `after` is gone, the first name greater than it
+ * is the resume point: the Local REST API lists a folder in JavaScript's
+ * default sort order, folder names with their trailing `/`, so raw names
+ * compare with `>` (never `localeCompare`) and every returned name is `<= after`.
  */
 function resolveResumeIndex(filtered: readonly string[], index: number, after: string): number {
   if (index >= 1 && index <= filtered.length && filtered[index - 1] === after) {
@@ -535,7 +562,8 @@ function resolveResumeIndex(filtered: readonly string[], index: number, after: s
   }
   const found = filtered.indexOf(after);
   if (found >= 0) return found + 1;
-  return Math.min(index, filtered.length);
+  const next = filtered.findIndex((raw) => raw > after);
+  return next < 0 ? filtered.length : next;
 }
 
 /**
@@ -585,7 +613,10 @@ function serializeFrames(frames: WalkFrame[]): SerializedWalkFrame[] {
  * least one completed listing, either remaining budget `<= CALL_BUDGET_RESERVE_MS`
  * or a subsequent `obsidian_timeout` (without caller abort) pauses the walk with
  * `stopReason: 'call_budget'`; zero completed listings still throw
- * `obsidian_timeout`.
+ * `obsidian_timeout`. `skippedFolders` counts, over the listings this page
+ * fetched, the folders `opts.regex` rejected that `opts.depth` left room to
+ * enter; a listing hydrated from `cachedWalk` was counted by the page that
+ * fetched it.
  */
 async function walkVaultPage(
   svc: ObsidianService,
@@ -598,6 +629,7 @@ async function walkVaultPage(
   entries: Entry[];
   pageListings: Map<string, readonly string[]>;
   remainingFrames: SerializedWalkFrame[];
+  skippedFolders: number;
   stopReason: StopReason;
   totalDirs: number;
   totalFiles: number;
@@ -607,6 +639,7 @@ async function walkVaultPage(
   let totalFiles = 0;
   let totalDirs = 0;
   let completedListings = 0;
+  let skippedFolders = 0;
   let stopReason: StopReason;
 
   while (frames.length > 0) {
@@ -653,7 +686,13 @@ async function walkVaultPage(
         }
 
         completedListings++;
-        listed = listing.files.filter((raw) => matchesWalkFilters(raw, opts));
+        const canEnterFolders = top.dp < opts.depth;
+        listed = listing.files.filter((raw) => {
+          if (matchesWalkFilters(raw, opts)) return true;
+          // `opts.regex` is the only filter a folder can fail.
+          if (canEnterFolders && raw.endsWith('/')) skippedFolders++;
+          return false;
+        });
       }
 
       const nextIdx = resumed ? resolveResumeIndex(listed, resumed.i, resumed.after) : 0;
@@ -695,12 +734,15 @@ async function walkVaultPage(
     stopReason = undefined;
   }
 
-  return { entries, pageListings, totalFiles, totalDirs, remainingFrames, stopReason };
-}
-
-/** True when a vault-relative path contains a `.` or `..` traversal segment on either separator. */
-function hasTraversalSegment(path: string): boolean {
-  return path.split(/[/\\]/).some((s) => s === '.' || s === '..');
+  return {
+    entries,
+    pageListings,
+    totalFiles,
+    totalDirs,
+    remainingFrames,
+    skippedFolders,
+    stopReason,
+  };
 }
 
 /** Validate a relative descendant path beneath `root` stored in a cursor frame (`dp > 1`). */
