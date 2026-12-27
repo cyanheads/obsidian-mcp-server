@@ -7,6 +7,7 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { unreadableFrontmatterNotice } from '@/mcp-server/tools/definitions/_shared/frontmatter-notices.js';
 import { getObsidianService } from '@/services/obsidian/obsidian-service.js';
 
 export const obsidianVaultNote = resource('obsidian://vault/{+path}', {
@@ -33,6 +34,12 @@ export const obsidianVaultNote = resource('obsidian://vault/{+path}', {
         size: z.number().describe('File size in bytes.'),
       })
       .describe('File metadata.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Present when the YAML block at the top of the note does not parse, so the properties and tags in it are missing from `frontmatter` and `tags`. Says how to repair it.',
+      ),
   }),
   auth: ['resource:obsidian-vault-note:read'],
   errors: [
@@ -42,6 +49,14 @@ export const obsidianVaultNote = resource('obsidian://vault/{+path}', {
       when: 'The requested path is outside OBSIDIAN_READ_PATHS (and OBSIDIAN_WRITE_PATHS, since write paths imply read access), or inside OBSIDIAN_DENY_PATHS.',
       recovery:
         'Use a path inside the configured read scope. The error data echoes the active scope; a `denied_path` denial carries none, since the operator withholds that path.',
+    },
+    {
+      reason: 'not_text',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The file has no text to return: its bytes are not UTF-8 and hold a NUL, as in most PDFs, images, and other binary files, and in UTF-16 text. A `.md` note is always returned, and so is text in an older encoding, with U+FFFD for each byte that does not decode.',
+      recovery:
+        'Show the file to the user with obsidian_open_in_ui, or, if that fails with `unopenable_path`, ask them to open it outside Obsidian. UTF-16 text can be read once it has been converted to UTF-8 outside Obsidian.',
     },
     {
       reason: 'note_missing',
@@ -70,8 +85,9 @@ export const obsidianVaultNote = resource('obsidian://vault/{+path}', {
   async handler(params, ctx) {
     const svc = getObsidianService();
     const path = decodeCapturedPath(params.path);
-    const note = await svc.getNoteJson(ctx, { type: 'path', path });
-    return note;
+    const note = await svc.getTextNote(ctx, { type: 'path', path });
+    const notice = unreadableFrontmatterNotice(note);
+    return notice === undefined ? note : { ...note, notice };
   },
 });
 

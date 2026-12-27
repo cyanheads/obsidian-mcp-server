@@ -7,7 +7,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { obsidianVaultNote } from '@/mcp-server/resources/definitions/obsidian-vault-note.resource.js';
+import { FILES } from '../file-samples.js';
 import { setupHarness } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 
@@ -120,6 +122,58 @@ describe('obsidian://vault/{+path}', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'path_traversal', recovery: { hint: declared?.recovery } },
     });
+  });
+
+  it('fails not_text for a PDF after one download, and returns a text file that is not a note', async () => {
+    const vault = installNoteVault({
+      'r.pdf': FILES['report.pdf'].bytes,
+      'legacy.csv': FILES['legacy.csv'].bytes,
+    });
+    const read = (path: string) =>
+      obsidianVaultNote.handler(
+        obsidianVaultNote.params!.parse({ path }),
+        createMockContext({
+          errors: obsidianVaultNote.errors,
+          uri: new URL(`obsidian://vault/${path}`),
+        }),
+      );
+    const declared = obsidianVaultNote.errors?.find((e) => e.reason === 'not_text');
+    await expect(read('r.pdf')).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { path: 'r.pdf', reason: 'not_text' },
+    });
+    // The resource handler factory fills this declared recovery onto the wire.
+    expect(declared?.recovery).toContain('obsidian_open_in_ui');
+    expect(declared?.recovery).toContain('if that fails with `unopenable_path`');
+    expect(vault.log).toEqual(['GET /vault/r.pdf']);
+    expect((await read('legacy.csv')).content).toBe('name,city\nJos\ufffd,M\ufffdlaga\n');
+  });
+
+  it('says in `notice` that a block whose YAML is broken was not read, and only then', async () => {
+    const vault = installNoteVault({
+      'broken.md': '---\nstatus: draft\nnote: *important*\n---\nBody #here\n',
+      'fine.md': '---\nstatus: draft\n---\nBody\n',
+      'prose.md': '---\n**Bold** text\n---\nBody\n',
+    });
+    const read = async (path: string) =>
+      obsidianVaultNote.output!.parse(
+        await obsidianVaultNote.handler(
+          obsidianVaultNote.params!.parse({ path }),
+          createMockContext({
+            errors: obsidianVaultNote.errors,
+            uri: new URL(`obsidian://vault/${path}`),
+          }),
+        ),
+      );
+    expect(await read('broken.md')).toMatchObject({
+      frontmatter: {},
+      tags: ['here'],
+      notice:
+        'The block between the `---` lines at the top of this note is not valid YAML, so Obsidian reads no properties from it, and any properties and tags in it are missing from this result. To repair it, read the note with `obsidian_get_note` (`format: "content"`) and edit the block with `obsidian_replace_in_note` (`scope: "frontmatter"`).',
+    });
+    expect(await read('fine.md')).not.toHaveProperty('notice');
+    expect(await read('prose.md')).not.toHaveProperty('notice');
+    expect(vault.log).toHaveLength(3);
   });
 
   it('rejects a path that names a folder instead of failing schema validation', async () => {

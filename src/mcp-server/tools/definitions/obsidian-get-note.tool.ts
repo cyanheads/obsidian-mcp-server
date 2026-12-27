@@ -7,6 +7,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
+import { isMdPath } from '@/services/obsidian/file-text.js';
+import { describeSpellings, otherSpellings } from '@/services/obsidian/frontmatter-editor.js';
 import { wikilinkCloser } from '@/services/obsidian/frontmatter-ops.js';
 import { getObsidianService } from '@/services/obsidian/obsidian-service.js';
 import {
@@ -14,9 +16,17 @@ import {
   extractSection,
   type SectionExtraction,
 } from '@/services/obsidian/section-extractor.js';
+import type { NoteTarget } from '@/services/obsidian/types.js';
+import {
+  unreadableFrontmatter,
+  unreadableFrontmatterNotice,
+} from './_shared/frontmatter-notices.js';
+import { composeNotices } from './_shared/limit.js';
 import { inlineCode } from './_shared/markdown.js';
+import { isUnindexedPath, pathSegments } from './_shared/note-path.js';
 import { SectionSchema, TargetSchema } from './_shared/schemas.js';
 import {
+  type CaseFallback,
   discloseCaseSubstitution,
   findCaseVariants,
   withCaseFallback,
@@ -30,13 +40,13 @@ const StatSchema = z.object({
 
 export const obsidianGetNote = tool('obsidian_get_note', {
   description:
-    'Read a note from the vault — by path, the active file, or a periodic note. Choose a `format` projection: raw body, full object, structural document map, or a single section. A `path` with no exact match but a single case-insensitive match in its folder reads that file instead and reports the path as sent in `requestedPath`; write and delete tools match paths exactly.',
+    'Read a note from the vault — by path, the active file, or a periodic note. Choose a `format` projection: raw body, full object, structural document map, or a single section. A `path` with no exact match reads the one file that matches it when letter case and accent encoding are ignored, folder names included, and reports the path as sent in `requestedPath`; write and delete tools match paths exactly. A file that holds no text, such as most PDFs and images, fails with `not_text`.',
   annotations: { readOnlyHint: true, idempotentHint: true },
   input: z.object({
     format: z
       .enum(['content', 'full', 'document-map', 'section'])
       .describe(
-        'Which projection to return. `content` — raw markdown body. `full` — content plus parsed frontmatter, tags, and file metadata. `document-map` — catalog of headings, block IDs, and frontmatter field names (use to discover patch targets). `section` — a single heading, block, or frontmatter section (requires `section`); heading sections include the full subtree under that heading and use `Parent::Child` syntax for nesting.',
+        'Which projection to return. `content` — raw markdown body, and the only format that reads a file whose name, or a folder of its path, starts with a dot, since Obsidian does not index those. `full` — content plus parsed frontmatter, tags, and file metadata. `document-map` — catalog of headings, block IDs, and frontmatter field names (use to discover patch targets). `section` — a single heading, block, or frontmatter section (requires `section`); heading sections include the full subtree under that heading and use `Parent::Child` syntax for nesting.',
       ),
     target: TargetSchema.describe('Where the note lives.'),
     section: SectionSchema.optional().describe(
@@ -46,7 +56,7 @@ export const obsidianGetNote = tool('obsidian_get_note', {
       .boolean()
       .default(false)
       .describe(
-        'When true with `format: "full"`, parses outgoing wiki and markdown link references from the note body. Skipped for other formats.',
+        'When true with `format: "full"`, returns links in both directions: `outgoingLinks`, the wiki and markdown link references parsed from the note body, and `backlinks`, the files that link to this note. `backlinks` is left out under OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS. Skipped for other formats.',
       ),
   }),
   output: z.object({
@@ -87,6 +97,12 @@ export const obsidianGetNote = tool('obsidian_get_note', {
               .optional()
               .describe(
                 'Outgoing link references parsed from the note body. Present when `includeLinks` is true. Vault-internal references only — external URLs (http, mailto, etc.) are filtered out.',
+              ),
+            backlinks: z
+              .array(z.string())
+              .optional()
+              .describe(
+                'Vault paths of every file that links to this note, from Obsidian’s link index: sorted, each listed once, `.canvas` files and the note itself included. Empty means nothing links here. Present when `includeLinks` is true, except under OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS, since the list covers the whole vault.',
               ),
           })
           .describe('Full projection — content plus parsed metadata.'),
@@ -136,13 +152,13 @@ export const obsidianGetNote = tool('obsidian_get_note', {
       .string()
       .optional()
       .describe(
-        'The `target.path` as sent. Present only when it had no exact match and its single case-insensitive match in the same folder, `result.path`, was read instead — write and delete tools need `result.path`.',
+        'The `target.path` as sent. Present only when it had no exact match and `result.path`, the single match when letter case and accent encoding are ignored, was read instead — write and delete tools need `result.path`.',
       ),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance when the read substituted a case-insensitive path match (names both paths), when a heading locator matched several headings (names the path that was read and points at `candidates` for the rest), or both.',
+        'Guidance when the read substituted a case-insensitive path match (names both paths), when a heading locator matched several headings (names the path that was read and points at `candidates` for the rest), when the file is one Obsidian does not index, so its letter case was not checked, when `format` is `full` and the YAML block at the top of the note does not parse, so the properties and tags in it are missing from the result, or when `backlinks` was left out under a path scope (names the search to run instead). Several can apply at once.',
       ),
   },
   auth: ['tool:obsidian_get_note:read'],
@@ -163,10 +179,18 @@ export const obsidianGetNote = tool('obsidian_get_note', {
         'Use a path inside the configured read scope. The error data echoes the active scope; a `denied_path` denial carries none, since the operator withholds that path.',
     },
     {
+      reason: 'not_text',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The file has no text to return: its bytes are not UTF-8 and hold a NUL, as in most PDFs, images, and other binary files, and in UTF-16 text. A `.md` note is always returned, and so is text in an older encoding, with U+FFFD for each byte that does not decode.',
+      recovery:
+        'Show the file to the user with obsidian_open_in_ui, or, if that fails with `unopenable_path`, ask them to open it outside Obsidian. UTF-16 text can be read once it has been converted to UTF-8 outside Obsidian.',
+    },
+    {
       reason: 'note_missing',
       thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The vault path does not resolve to an existing note.',
+      when: 'The vault path does not resolve to an existing note, or it holds a name that starts with a dot and `format` is not `content`.',
       recovery:
         'Verify the path with obsidian_list_notes or use obsidian_search_notes to locate the note.',
     },
@@ -174,7 +198,7 @@ export const obsidianGetNote = tool('obsidian_get_note', {
       reason: 'ambiguous_path',
       thrownBy: 'service',
       code: JsonRpcErrorCode.Conflict,
-      when: 'The parent directory contains multiple files whose names differ only in case (case-sensitive filesystems only).',
+      when: 'The path has no exact match and several files match it when letter case and accent encoding are ignored, in one folder or in folders whose names differ only that way (case-sensitive filesystems only).',
       recovery: 'Retry with one of the exact paths listed in `matches` on the error data.',
     },
     {
@@ -212,14 +236,14 @@ export const obsidianGetNote = tool('obsidian_get_note', {
       reason: 'frontmatter_invalid',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: '`format` is `"document-map"` and the note\'s YAML frontmatter could not be parsed by the Local REST API.',
+      when: '`format` is `"document-map"`, or `"section"` for a frontmatter field, and the note\'s YAML frontmatter does not parse, so Obsidian reads no properties from it. A heading or block section of such a note can still be read.',
       recovery:
         'Read the raw note with obsidian_get_note (format "content") and repair the YAML between the `---` fences with obsidian_replace_in_note (scope "frontmatter") or obsidian_write_note (overwrite: true).',
     },
     {
       reason: 'section_missing',
       code: JsonRpcErrorCode.NotFound,
-      when: '`format` was `"section"` and the named heading, block reference, or frontmatter field does not exist in the resolved note.',
+      when: '`format` was `"section"` and the named heading, block reference, or frontmatter field does not exist in the resolved note. The message names a frontmatter field the note has under the same name in another letter case.',
       recovery:
         'Call obsidian_get_note with format "document-map" to list available headings, blocks, and frontmatter fields, then retry with one of those locators.',
     },
@@ -244,18 +268,48 @@ export const obsidianGetNote = tool('obsidian_get_note', {
   async handler(input, ctx) {
     const svc = getObsidianService();
     const { target } = input;
+    const unindexed = target.type === 'path' && isUnindexedPath(target.path);
+
+    /**
+     * `withCaseFallback` on `target`. The contract's `note_missing` recovery
+     * points at the listing and search tools, which never show a file Obsidian
+     * does not index, so a miss on one gets a hint of its own.
+     */
+    const read = async <T>(fn: (t: NoteTarget) => Promise<T>): Promise<CaseFallback<T>> => {
+      try {
+        return await withCaseFallback(ctx, svc, target, fn);
+      } catch (err) {
+        if (!unindexed || !(err instanceof McpError) || err.data?.reason !== 'note_missing') {
+          throw err;
+        }
+        const hint =
+          input.format === 'content'
+            ? 'Send the exact path of the file, letter case included. Obsidian does not index names that start with a dot, so obsidian_list_notes and obsidian_search_notes cannot show it.'
+            : 'Read this path with `format: "content"`. Obsidian does not index names that start with a dot, so no other format can read it.';
+        throw ctx.fail(
+          'note_missing',
+          err.message,
+          { ...err.data, recovery: { hint } },
+          { cause: err },
+        );
+      }
+    };
 
     if (input.format === 'content') {
-      if (target.type !== 'path' || /\.md$/i.test(target.path)) {
-        const fallback = await withCaseFallback(ctx, svc, target, (t) => svc.getNoteJson(ctx, t));
+      if (target.type !== 'path' || (isMdPath(target.path) && !unindexed)) {
+        const fallback = await read((t) => svc.getTextNote(ctx, t));
         discloseCaseSubstitution(ctx, fallback, 'read');
         const note = fallback.result;
         return {
           result: { format: 'content' as const, path: note.path, content: note.content },
         };
       }
-      let fallback = await withCaseFallback(ctx, svc, target, (t) => svc.getNoteContent(ctx, t));
-      if (fallback.requestedPath === undefined) {
+      let fallback = await read((t) => svc.getTextContent(ctx, t));
+      if (unindexed) {
+        ctx.enrich.notice(
+          `Obsidian does not index names that start with a dot, so ${inlineCode(target.path)} was read from disk as spelled, and its letter case was not checked against the file's own name.`,
+        );
+      } else if (fallback.requestedPath === undefined) {
         const { exact, variants } = await findCaseVariants(ctx, svc, target.path, {
           bestEffort: true,
         });
@@ -275,27 +329,41 @@ export const obsidianGetNote = tool('obsidian_get_note', {
     }
 
     if (input.format === 'full') {
-      const fallback = await withCaseFallback(ctx, svc, target, (t) => svc.getNoteJson(ctx, t));
-      discloseCaseSubstitution(ctx, fallback, 'read');
+      const fallback = await read((t) => svc.getTextNote(ctx, t));
+      const caseNotice = discloseCaseSubstitution(ctx, fallback, 'read');
       const note = fallback.result;
+      /**
+       * Obsidian resolves backlinks across the whole vault, so under a read
+       * scope the list, and even its length, would tell of notes outside it.
+       */
+      const withheld = input.includeLinks && svc.policy.restrictsReads;
+      const notice = composeNotices(
+        caseNotice,
+        unreadableFrontmatterNotice(note),
+        withheld ? backlinksWithheldNotice(note.path) : undefined,
+      );
+      if (notice !== undefined) ctx.enrich.notice(notice);
+      const full = {
+        format: 'full' as const,
+        path: note.path,
+        content: note.content,
+        frontmatter: note.frontmatter,
+        tags: note.tags,
+        stat: note.stat,
+      };
+      if (!input.includeLinks) return { result: full };
       return {
         result: {
-          format: 'full' as const,
-          path: note.path,
-          content: note.content,
-          frontmatter: note.frontmatter,
-          tags: note.tags,
-          stat: note.stat,
-          ...(input.includeLinks ? { outgoingLinks: parseOutgoingLinks(note.content) } : {}),
+          ...full,
+          outgoingLinks: parseOutgoingLinks(note.content),
+          ...(note.backlinks && !withheld ? { backlinks: note.backlinks.toSorted() } : {}),
         },
       };
     }
 
     if (input.format === 'document-map') {
       if (target.type === 'path') {
-        const fallback = await withCaseFallback(ctx, svc, target, (t) =>
-          svc.getDocumentMap(ctx, t),
-        );
+        const fallback = await read((t) => svc.getDocumentMap(ctx, t));
         discloseCaseSubstitution(ctx, fallback, 'read');
         const map = fallback.result;
         return {
@@ -309,7 +377,7 @@ export const obsidianGetNote = tool('obsidian_get_note', {
         };
       }
       // Resolve once and read the map from that note, so `path` and the map always agree.
-      const pinned = await svc.resolveTarget(ctx, target);
+      const pinned = svc.pinTarget(target, (await svc.getTextNote(ctx, target)).path);
       const map = await svc.getDocumentMap(ctx, pinned);
       return {
         result: {
@@ -327,9 +395,19 @@ export const obsidianGetNote = tool('obsidian_get_note', {
         format: input.format,
       });
     }
-    const fallback = await withCaseFallback(ctx, svc, target, (t) => svc.getNoteJson(ctx, t));
+    const fallback = await read((t) => svc.getTextNote(ctx, t));
     const caseNotice = discloseCaseSubstitution(ctx, fallback, 'read');
     const note = fallback.result;
+    const property = input.section.type === 'frontmatter' ? input.section.target : undefined;
+    const problem = property === undefined ? undefined : unreadableFrontmatter(note);
+    if (property !== undefined && problem !== undefined) {
+      throw ctx.fail(
+        'frontmatter_invalid',
+        `Cannot read the property '${property}' in ${note.path}: ${problem}`,
+        { path: note.path },
+        { literals: [property] },
+      );
+    }
     // `extractSection` throws `NotFound` for missing heading/block/frontmatter
     // targets — those route through the contract; anything else bubbles up to
     // the framework's default classifier.
@@ -338,11 +416,14 @@ export const obsidianGetNote = tool('obsidian_get_note', {
       extracted = extractSection(note, input.section);
     } catch (err) {
       if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) throw err;
+      const spellings =
+        property === undefined ? [] : otherSpellings(Object.keys(note.frontmatter), property);
+      const known = spellings.length > 0 ? ` It has ${describeSpellings(spellings)}.` : '';
       throw ctx.fail(
         'section_missing',
-        err.message,
+        `${err.message}${known}`,
         { path: note.path, section: input.section },
-        { cause: err },
+        { cause: err, literals: spellings },
       );
     }
     const { candidates, sectionTarget, value } = extracted;
@@ -389,11 +470,15 @@ export const obsidianGetNote = tool('obsidian_get_note', {
           lines.push(`- ${inlineCode(k)}: ${inlineValue(result.frontmatter[k])}`);
         }
       }
-      if (result.outgoingLinks && result.outgoingLinks.length > 0) {
+      if (result.outgoingLinks) {
         lines.push('', `**Outgoing links (${result.outgoingLinks.length})**`);
         for (const l of result.outgoingLinks) {
           lines.push(`- [${l.type}] ${escapeMarkdownInline(l.target)}`);
         }
+      }
+      if (result.backlinks) {
+        lines.push('', `**Backlinks (${result.backlinks.length})**`);
+        for (const path of result.backlinks) lines.push(`- ${escapeMarkdownInline(path)}`);
       }
       // The blank line keeps the raw body's first line out of the label's block.
       lines.push('', '**Content**', '', result.content);
@@ -434,6 +519,17 @@ export const obsidianGetNote = tool('obsidian_get_note', {
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
+
+/**
+ * Why `backlinks` is missing under a read scope, and the search that finds the
+ * readable ones: notes whose text holds the name a link to `path` is written
+ * with, which for a note is its file name without `.md`.
+ */
+function backlinksWithheldNotice(path: string): string {
+  const name = (pathSegments(path).at(-1) ?? path).replace(/\.md$/i, '');
+  const logic = JSON.stringify({ in: [name, { var: 'content' }] });
+  return `\`backlinks\` is left out: Obsidian's list covers the whole vault, and OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS limits what this server can read. To find links from readable notes, search \`content\` for the link text with \`obsidian_search_notes\`: \`mode: "jsonlogic"\` and \`logic\` ${inlineCode(logic)}. Each hit holds that text, as a link or not.`;
+}
 
 /** A frontmatter section's value as its own block: a string as escaped text, anything else as fenced JSON. */
 function blockValue(v: unknown): string {

@@ -7,18 +7,28 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { Lexer } from 'marked';
 import { describe, expect, it } from 'vitest';
+import type { ServerConfig } from '@/config/server-config.js';
 import { obsidianGetNote } from '@/mcp-server/tools/definitions/obsidian-get-note.tool.js';
+import { obsidianOpenInUi } from '@/mcp-server/tools/definitions/obsidian-open-in-ui.tool.js';
+import {
+  type ObsidianFetch,
+  ObsidianService,
+  setObsidianService,
+} from '@/services/obsidian/obsidian-service.js';
 import {
   contractErrorOf,
   expectLinearCost,
   installMovingTargetVault,
   MOVING_TARGET_NOTES,
+  makeTestConfig,
   markdownText,
+  mockResponse,
   noteJson,
   repeatKey,
   servePluginVersion,
   setupHarness,
 } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 
@@ -1018,19 +1028,25 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
 
   const REQUESTED = 'Notes/MyNote.md';
   const CANONICAL = 'Notes/mynote.md';
-  const CASE_NOTICE =
-    '`Notes/MyNote.md` has no exact match; read `Notes/mynote.md`, the one file in that folder whose name matches it ignoring case. Write and delete tools match paths exactly — pass them `Notes/mynote.md`.';
+  const caseNotice = (requested: string) =>
+    `\`${requested}\` has no exact match; read \`Notes/mynote.md\`, which matches it when letter case and accent encoding are ignored. Write and delete tools match paths exactly — pass them \`Notes/mynote.md\`.`;
+  const CASE_NOTICE = caseNotice(REQUESTED);
   const DUP_NOTE = ['# Root', '## Dup', 'first', '## Dup', 'second'].join('\n');
   const DUP_NOTICE =
     'Heading `Root::Dup` is ambiguous — 2 headings share that name; read `Root::Dup`. See `candidates` for the rest. Every one has the same full path, so the write tools reject it with `ambiguous_section`.';
   const asJson = { headers: { 'content-type': 'application/json' } };
 
-  /** The requested path 404s and its folder holds exactly one case-insensitive match. */
-  function serveCaseMatch(canonicalReply: () => void): void {
+  /** The requested path 404s, as does its folder when not spelled `Notes/`, and one file matches it. */
+  function serveCaseMatch(canonicalReply: () => void, requested: string = REQUESTED): void {
     const { pool } = harness.current();
     pool
-      .intercept({ path: `/vault/${REQUESTED}`, method: 'GET' })
+      .intercept({ path: `/vault/${requested}`, method: 'GET' })
       .reply(404, { message: 'absent' });
+    const folder = requested.slice(0, requested.indexOf('/') + 1);
+    if (folder !== 'Notes/') {
+      pool.intercept({ path: `/vault/${folder}`, method: 'GET' }).reply(404, { message: 'absent' });
+      pool.intercept({ path: '/vault/', method: 'GET' }).reply(200, { files: ['Notes/'] });
+    }
     pool.intercept({ path: '/vault/Notes/', method: 'GET' }).reply(200, { files: ['mynote.md'] });
     canonicalReply();
   }
@@ -1047,32 +1063,35 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
     return res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
   }
 
-  it.each([
-    ['content', {}, serveCanonicalNote('body')],
-    ['full', {}, serveCanonicalNote('body')],
-    [
-      'document-map',
-      {},
-      () => {
-        servePluginVersion(harness.current().pool, '4.2.0');
-        harness
-          .current()
-          .pool.intercept({ path: `/vault/${CANONICAL}`, method: 'GET' })
-          .reply(200, { headings: ['Top'], blocks: [], frontmatterFields: [] }, asJson);
-      },
-    ],
-    [
-      'section',
-      { section: { type: 'heading', target: 'Root' } },
-      serveCanonicalNote('# Root\nbody'),
-    ],
-  ] as const)(
-    'discloses the substitution on both surfaces (format %s)',
-    async (format, extra, reply) => {
-      serveCaseMatch(reply);
+  describe.each([
+    ['file name', REQUESTED],
+    ['folder name', 'notes/mynote.md'],
+    ['folder and file name', 'NOTES/MyNote.md'],
+  ])('a substituted %s', (_label, requested) => {
+    it.each([
+      ['content', {}, serveCanonicalNote('body')],
+      ['full', {}, serveCanonicalNote('body')],
+      [
+        'document-map',
+        {},
+        () => {
+          servePluginVersion(harness.current().pool, '4.2.0');
+          harness
+            .current()
+            .pool.intercept({ path: `/vault/${CANONICAL}`, method: 'GET' })
+            .reply(200, { headings: ['Top'], blocks: [], frontmatterFields: [] }, asJson);
+        },
+      ],
+      [
+        'section',
+        { section: { type: 'heading', target: 'Root' } },
+        serveCanonicalNote('# Root\nbody'),
+      ],
+    ] as const)('is disclosed on both surfaces (format %s)', async (format, extra, reply) => {
+      serveCaseMatch(reply, requested);
       const res = await runToolContract(obsidianGetNote, {
         format,
-        target: { type: 'path', path: REQUESTED },
+        target: { type: 'path', path: requested },
         ...extra,
       });
 
@@ -1083,14 +1102,14 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
         result: { path: string };
       };
       expect(structured.result.path).toBe(CANONICAL);
-      expect(structured.requestedPath).toBe(REQUESTED);
-      expect(structured.notice).toBe(CASE_NOTICE);
+      expect(structured.requestedPath).toBe(requested);
+      expect(structured.notice).toBe(caseNotice(requested));
       // The notice is authored Markdown, so its code spans read as their text.
       expect(markdownText((res.content.at(-1) as { text: string }).text)).toBe(
-        `requestedPath: ${REQUESTED}\n${CASE_NOTICE.replaceAll('`', '')}`,
+        `requestedPath: ${requested}\n${caseNotice(requested).replaceAll('`', '')}`,
       );
-    },
-  );
+    });
+  });
 
   it('keeps both messages when a substituted section read also matches an ambiguous heading', async () => {
     serveCaseMatch(serveCanonicalNote(DUP_NOTE));
@@ -1257,7 +1276,7 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
     });
 
     const expectedNotice =
-      '`data.json` has no exact match; read `Data.json`, the one file in that folder whose name matches it ignoring case. Write and delete tools match paths exactly — pass them `Data.json`.';
+      '`data.json` has no exact match; read `Data.json`, which matches it when letter case and accent encoding are ignored. Write and delete tools match paths exactly — pass them `Data.json`.';
     expect(res.isError).toBeFalsy();
     expect(requests).toEqual([
       { accept: 'text/markdown', path: '/vault/data.json' },
@@ -1274,36 +1293,141 @@ describe('obsidian_get_note / case-insensitive fallback', () => {
   });
 
   it.each([
-    ['unindexed non-.md absent from listing', 200, { files: ['other.md'] }],
-    ['non-.md whose parent listing fails with 404', 404, { message: 'missing' }],
+    ['a non-.md file absent from the listing', 200, { files: ['other.md'] }],
+    ['a non-.md file whose folder listing fails with 404', 404, { message: 'missing' }],
   ])(
     'keeps primary content intact without a false notice for %s',
     async (_label, listStatus, listBody) => {
       const { pool } = harness.current();
       pool
-        .intercept({ path: '/vault/.obsidian/app.json', method: 'GET' })
+        .intercept({ path: '/vault/app.json', method: 'GET' })
         .reply(200, '{"theme":"moonstone"}');
-      pool
-        .intercept({ path: '/vault/.obsidian/', method: 'GET' })
-        .reply(listStatus, listBody, asJson);
+      pool.intercept({ path: '/vault/', method: 'GET' }).reply(listStatus, listBody, asJson);
 
       const res = await runToolContract(obsidianGetNote, {
         format: 'content',
-        target: { type: 'path', path: '.obsidian/app.json' },
+        target: { type: 'path', path: 'app.json' },
       });
 
       expect(res.isError).toBeFalsy();
       expect(res.structuredContent).toEqual({
-        result: {
-          format: 'content',
-          path: '.obsidian/app.json',
-          content: '{"theme":"moonstone"}',
-        },
+        result: { format: 'content', path: 'app.json', content: '{"theme":"moonstone"}' },
       });
       expect(res.structuredContent).not.toHaveProperty('requestedPath');
       expect(res.structuredContent).not.toHaveProperty('notice');
     },
   );
+
+  describe('a path with a dot-name', () => {
+    /** Records every request, answering the one for `path` with `status` and `body`. */
+    function serveOnly(path: string, status: number, body: unknown): string[] {
+      const requests: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        harness
+          .current()
+          .pool.intercept({ path: () => true, method: 'GET' })
+          .reply((opts) => {
+            requests.push(`${opts.path} ${opts.headers.Accept ?? opts.headers.accept}`);
+            return opts.path === `/vault/${path}`
+              ? { statusCode: status, data: body }
+              : { statusCode: 404, data: { message: 'absent' } };
+          });
+      }
+      return requests;
+    }
+
+    it.each([
+      '.claude/CLAUDE.md',
+      'Projects/.hidden.md',
+      '.claude/settings.json',
+      '.obsidian/app.json',
+    ])('is read from disk in one request and says so: %s', async (path) => {
+      const requests = serveOnly(path, 200, 'on disk');
+      const res = await runToolContract(obsidianGetNote, {
+        format: 'content',
+        target: { type: 'path', path },
+      });
+
+      const notice = `Obsidian does not index names that start with a dot, so \`${path}\` was read from disk as spelled, and its letter case was not checked against the file's own name.`;
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toEqual({
+        result: { format: 'content', path, content: 'on disk' },
+        notice,
+      });
+      expect(markdownText((res.content.at(-1) as { text: string }).text)).toBe(
+        notice.replaceAll('`', ''),
+      );
+      expect(requests).toEqual([`/vault/${path} text/markdown`]);
+    });
+
+    it.each([
+      [
+        'content',
+        'text/markdown',
+        'Send the exact path of the file, letter case included. Obsidian does not index names that start with a dot, so obsidian_list_notes and obsidian_search_notes cannot show it.',
+      ],
+      [
+        'full',
+        'application/vnd.olrapi.note+json',
+        'Read this path with `format: "content"`. Obsidian does not index names that start with a dot, so no other format can read it.',
+      ],
+      [
+        'section',
+        'application/vnd.olrapi.note+json',
+        'Read this path with `format: "content"`. Obsidian does not index names that start with a dot, so no other format can read it.',
+      ],
+    ] as const)('misses with a hint that fits it (format %s)', async (format, accept, hint) => {
+      const requests = serveOnly('.claude/CLAUDE.md', 404, { message: 'absent' });
+      const res = await runToolContract(obsidianGetNote, {
+        format,
+        target: { type: 'path', path: '.claude/CLAUDE.md' },
+        ...(format === 'section' ? { section: { type: 'heading', target: 'Top' } } : {}),
+      });
+
+      expect(res.isError).toBe(true);
+      expect((res.structuredContent as { error: object }).error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        message: 'Not found: .claude/CLAUDE.md',
+        data: { reason: 'note_missing', path: '.claude/CLAUDE.md', recovery: { hint } },
+      });
+      expect(markdownText(textOf(res))).toContain(`Recovery: ${hint}`);
+      expect(requests).toEqual([`/vault/.claude/CLAUDE.md ${accept}`]);
+    });
+
+    it('names the content format when a document map misses', async () => {
+      const { pool } = harness.current();
+      servePluginVersion(pool, '4.2.0');
+      pool
+        .intercept({ path: '/vault/Projects/.hidden.md', method: 'GET' })
+        .reply(404, { message: 'absent' });
+      const { data } = await contractErrorOf(obsidianGetNote, {
+        format: 'document-map',
+        target: { type: 'path', path: 'Projects/.hidden.md' },
+      });
+      expect(data).toMatchObject({
+        reason: 'note_missing',
+        recovery: { hint: expect.stringContaining('`format: "content"`') },
+      });
+    });
+
+    it('keeps the declared recovery for a miss on an indexed name', async () => {
+      const { pool } = harness.current();
+      pool
+        .intercept({ path: '/vault/a.b/gone.md', method: 'GET' })
+        .reply(404, { message: 'absent' });
+      pool.intercept({ path: '/vault/a.b/', method: 'GET' }).reply(200, { files: ['other.md'] });
+      const { data } = await contractErrorOf(obsidianGetNote, {
+        format: 'content',
+        target: { type: 'path', path: 'a.b/gone.md' },
+      });
+      expect(data).toMatchObject({
+        reason: 'note_missing',
+        recovery: {
+          hint: 'Verify the path with obsidian_list_notes or use obsidian_search_notes to locate the note.',
+        },
+      });
+    });
+  });
 
   it('resolves a 404 non-.md case mismatch in 3 requests without a duplicate listFiles call', async () => {
     const requests: string[] = [];
@@ -1857,6 +1981,136 @@ describe('obsidian_get_note / includeLinks', () => {
   });
 });
 
+describe('obsidian_get_note / backlinks', () => {
+  const PATH = 'Projects/Hub.md';
+  const WITHHELD =
+    '`backlinks` is left out: Obsidian\'s list covers the whole vault, and OBSIDIAN_READ_PATHS or OBSIDIAN_DENY_PATHS limits what this server can read. To find links from readable notes, search `content` for the link text with `obsidian_search_notes`: `mode: "jsonlogic"` and `logic` `{"in":["Hub",{"var":"content"}]}`. Each hit holds that text, as a link or not.';
+
+  /** A vault whose one note, {@link PATH}, comes back with `extra` in its JSON. Records each request. */
+  function serveHub(extra: object, config: Partial<ServerConfig> = {}): string[] {
+    const requests: string[] = [];
+    const json = (status: number, body: unknown) =>
+      mockResponse(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json', 'content-disposition': 'attachment' },
+      });
+    const fetchImpl: ObsidianFetch = async (url, init) => {
+      const route = decodeURIComponent(new URL(url).pathname);
+      requests.push(`${init.method} ${route}`);
+      if (route === `/vault/${PATH}`)
+        return json(200, { ...noteJson(PATH, 'No links.'), ...extra });
+      if (route !== '/vault/Projects/') return json(404, { message: 'absent' });
+      return mockResponse('{"files":["Hub.md"]}', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    setObsidianService(new ObsidianService(makeTestConfig(config), fetchImpl));
+    return requests;
+  }
+
+  async function read(path: string = PATH, args: object = { format: 'full', includeLinks: true }) {
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'full',
+      target: { type: 'path', path },
+      ...args,
+    });
+    expect(res.isError).toBeFalsy();
+    const structured = res.structuredContent as {
+      notice?: string;
+      requestedPath?: string;
+      result: { backlinks?: string[]; outgoingLinks?: object[]; path: string };
+    };
+    return { ...structured, text: res.content.map((b) => (b as { text: string }).text).join('\n') };
+  }
+
+  it('lists every linking file sorted, on both surfaces', async () => {
+    const upstream = ['b/x_1.md', PATH, 'a.md', 'Z.md', 'a.canvas'];
+    serveHub({ backlinks: upstream });
+    const out = await read();
+    const sorted = [PATH, 'Z.md', 'a.canvas', 'a.md', 'b/x_1.md'];
+    expect(out.result.backlinks).toEqual(sorted);
+    expect(markdownText(out.text)).toContain(['Backlinks (5)', ...sorted].join('\n'));
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('tells "nothing links here" from "left out" on both surfaces', async () => {
+    serveHub({ backlinks: [] });
+    const out = await read();
+    expect(out.result).toMatchObject({ outgoingLinks: [], backlinks: [] });
+    expect(out.text).toContain('\n**Outgoing links (0)**\n\n**Backlinks (0)**\n\n**Content**\n');
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    ['a read scope', { readPaths: ['projects'] }],
+    ['a deny list', { denyPaths: ['private'] }],
+    ['both', { readPaths: ['projects'], denyPaths: ['projects/secret'] }],
+  ])('is left out under %s, with one notice whatever links here', async (_label, config) => {
+    for (const backlinks of [['private/a.md', 'Projects/b.md'], ['Projects/b.md'], []]) {
+      serveHub({ backlinks }, config);
+      const out = await read();
+      expect(out.result).not.toHaveProperty('backlinks');
+      expect(out.result.outgoingLinks).toEqual([]);
+      expect(out.notice).toBe(WITHHELD);
+      expect(out.text).not.toContain('**Backlinks');
+      expect(out.text).not.toContain('private/a.md');
+      expect(markdownText(out.text).split('is left out')).toHaveLength(2);
+    }
+  });
+
+  it('keeps the case substitution in the same notice', async () => {
+    serveHub({ backlinks: [] }, { denyPaths: ['private'] });
+    const out = await read('Projects/hub.md');
+    expect(out.requestedPath).toBe('Projects/hub.md');
+    expect(out.notice).toBe(
+      `\`Projects/hub.md\` has no exact match; read \`${PATH}\`, which matches it when letter case and accent encoding are ignored. Write and delete tools match paths exactly — pass them \`${PATH}\`. ${WITHHELD}`,
+    );
+  });
+
+  it.each([
+    ['a write scope', { writePaths: ['other'] }],
+    ['read-only mode', { readOnly: true }],
+  ])('is returned under %s alone', async (_label, config) => {
+    serveHub({ backlinks: ['a.md'] }, config);
+    const out = await read();
+    expect(out.result.backlinks).toEqual(['a.md']);
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('is left out with no notice when the plugin sends none', async () => {
+    serveHub({});
+    const out = await read();
+    expect(out.result).not.toHaveProperty('backlinks');
+    expect(out.result.outgoingLinks).toEqual([]);
+    expect(out.text).not.toContain('Backlinks');
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    ['includeLinks false', { format: 'full', includeLinks: false }],
+    ['format content', { format: 'content', includeLinks: true }],
+    [
+      'format section',
+      { format: 'section', includeLinks: true, section: { type: 'frontmatter', target: 'k' } },
+    ],
+  ])('stays out with %s, scoped or not', async (_label, args) => {
+    for (const config of [{}, { denyPaths: ['private'] }]) {
+      serveHub({ backlinks: ['a.md'], frontmatter: { k: 1 } }, config);
+      const out = await read(PATH, args);
+      expect(out.result).not.toHaveProperty('backlinks');
+      expect(out).not.toHaveProperty('notice');
+      expect(out.text).not.toContain('Backlinks');
+    }
+  });
+
+  it('costs no extra request', async () => {
+    const requests = serveHub({ backlinks: ['a.md'] });
+    await read();
+    expect(requests).toEqual([`GET /vault/${PATH}`]);
+  });
+});
+
 /**
  * Asserts `text` parses — under `marked`, which reads these shapes as
  * CommonMark does — to `label` as a paragraph of its own, followed by exactly
@@ -1929,7 +2183,7 @@ describe('obsidian_get_note / format()', () => {
     expect(text).toContain('[markdown] Notes/with spaces.md');
   });
 
-  it('omits the outgoing-links section when outgoingLinks is empty or absent', () => {
+  it('renders an empty outgoingLinks as a heading with a count of 0, and none when absent', () => {
     const baseResult = {
       format: 'full' as const,
       path: 'A.md',
@@ -1940,7 +2194,9 @@ describe('obsidian_get_note / format()', () => {
     };
     const empty = obsidianGetNote.format!({ result: { ...baseResult, outgoingLinks: [] } });
     const absent = obsidianGetNote.format!({ result: baseResult });
-    expect((empty[0] as { text: string }).text).not.toContain('Outgoing links');
+    expect((empty[0] as { text: string }).text).toContain(
+      '\n**Outgoing links (0)**\n\n**Content**\n',
+    );
     expect((absent[0] as { text: string }).text).not.toContain('Outgoing links');
   });
 
@@ -2402,4 +2658,166 @@ describe('obsidian_get_note / non-markdown post-200 findCaseVariants stays singl
       });
     },
   );
+});
+
+describe('obsidian_get_note / a note whose YAML does not parse', () => {
+  const UNREADABLE = [
+    ['an unquoted colon', 'status: draft\ntitle: Report: Q3 [final'],
+    ['a value that starts with @', 'status: draft\nowner: @casey'],
+    ['a value that starts with a backtick', 'status: draft\ncmd: `ls`'],
+    ['a tab indent', 'status: draft\nlist:\n\t- a'],
+    ['a duplicate key', 'status: draft\nstatus: final'],
+    ['an unclosed quote', 'status: draft\ntitle: "open'],
+    ['an alias with no anchor', 'status: draft\nnote: *important*'],
+  ] as const;
+  const NOTICE =
+    'The block between the `---` lines at the top of this note is not valid YAML, so Obsidian reads no properties from it, and any properties and tags in it are missing from this result. To repair it, read the note with `obsidian_get_note` (`format: "content"`) and edit the block with `obsidian_replace_in_note` (`scope: "frontmatter"`).';
+
+  const read = async (args: object, path = 'N.md') => {
+    const res = await runToolContract(obsidianGetNote, {
+      target: { type: 'path', path },
+      ...args,
+    } as never);
+    const structured = res.structuredContent as {
+      error?: { code: number; message: string; data: { reason: string } };
+      notice?: string;
+      requestedPath?: string;
+      result: Record<string, unknown>;
+    };
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    return { ...structured, text: markdownText(text) };
+  };
+  const property = (target: string) => ({
+    format: 'section',
+    section: { type: 'frontmatter', target },
+  });
+
+  it.each(UNREADABLE)('full returns what it has, with a notice, for %s', async (_label, yaml) => {
+    const vault = installNoteVault({ 'N.md': `---\n${yaml}\n---\nBody #here\n` });
+    const out = await read({ format: 'full' });
+    expect(out.result).toMatchObject({ frontmatter: {}, tags: ['here'] });
+    expect(out.notice).toBe(NOTICE);
+    expect(out.text).toContain(markdownText(NOTICE));
+    expect(vault.log).toEqual(['GET /vault/N.md']);
+  });
+
+  it.each(
+    UNREADABLE.flatMap(([label, yaml]) =>
+      ['status', 'nowhere'].map((key) => [key, label, yaml] as const),
+    ),
+  )(
+    'a section read of the property %s fails frontmatter_invalid for %s',
+    async (key, _label, yaml) => {
+      installNoteVault({ 'N.md': `---\n${yaml}\n---\nBody\n` });
+      const out = await read(property(key));
+      const hint = obsidianGetNote.errors?.find(
+        (e) => e.reason === 'frontmatter_invalid',
+      )?.recovery;
+      expect(out.error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { path: 'N.md', reason: 'frontmatter_invalid', recovery: { hint } },
+      });
+      expect(out.error?.message).toContain(`Cannot read the property '${key}' in N.md: `);
+      expect(out.text).toContain(hint);
+    },
+  );
+
+  it.each([
+    ['content', { format: 'content' }],
+    ['a heading', { format: 'section', section: { type: 'heading', target: 'H' } }],
+    ['a block', { format: 'section', section: { type: 'block', target: 'b1' } }],
+  ])('%s reads as usual, with no notice', async (_label, args) => {
+    installNoteVault({ 'N.md': `---\n${UNREADABLE[0][1]}\n---\n# H\n\nBody ^b1\n` });
+    const out = await read(args);
+    expect(out).not.toHaveProperty('error');
+    expect(out).not.toHaveProperty('notice');
+    expect(out.text).toContain('Body');
+  });
+
+  it.each([
+    ['no block', 'Body\n'],
+    ['an empty block', '---\n---\nBody\n'],
+    ['only comments', '---\n# status: x\n---\nBody\n'],
+    ['prose between two rules', '---\n**Bold** text\n---\nBody\n'],
+    ['a list between two rules', '---\n- a\n- b\n---\nBody\n'],
+    ['a block that never closes', '---\nstatus: [x\nBody\n'],
+    ['names that differ only in letter case', '---\nstate: 1\nState: 2\n---\nBody\n'],
+  ])('leaves a note with %s as it is', async (_label, note) => {
+    installNoteVault({ 'N.md': note });
+    expect(await read({ format: 'full' })).not.toHaveProperty('notice');
+    expect((await read(property('status'))).error?.data.reason).toBe('section_missing');
+  });
+
+  it('full joins the letter-case, unreadable-YAML, and backlinks notices', async () => {
+    installNoteVault(
+      { 'Notes/N.md': `---\n${UNREADABLE[0][1]}\n---\nBody\n` },
+      { config: { readPaths: ['notes'] } },
+    );
+    const out = await read({ format: 'full', includeLinks: true }, 'Notes/n.md');
+    expect(out.requestedPath).toBe('Notes/n.md');
+    const [first, last] = (out.notice ?? '').split(` ${NOTICE} `);
+    expect(first).toMatch(
+      /^`Notes\/n\.md` has no exact match; read `Notes\/N\.md`.*`Notes\/N\.md`\.$/,
+    );
+    expect(last).toMatch(/^`backlinks` is left out: .* as a link or not\.$/);
+    expect(out.text).toContain(markdownText(out.notice ?? ''));
+  });
+});
+
+describe('obsidian_get_note / a property that differs only in letter case', () => {
+  const missing = async (section: { target: string; type: 'frontmatter' | 'heading' }) => {
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'section',
+      target: { type: 'path', path: 'N.md' },
+      section,
+    });
+    const { error } = res.structuredContent as {
+      error: { data: { reason: string }; message: string };
+    };
+    expect(error.data.reason).toBe('section_missing');
+    const text = res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    return { message: error.message, text: markdownText(text) };
+  };
+
+  it.each([
+    [
+      '---\nstatus: a\nSTATUS: b\n---\n',
+      "Frontmatter key 'Status' not found in N.md. It has 'status' and 'STATUS', which differ only in letter case.",
+    ],
+    [
+      '---\nstatus: a\n---\n',
+      "Frontmatter key 'Status' not found in N.md. It has 'status', which differs only in letter case.",
+    ],
+    ['---\nstate: a\n---\n', "Frontmatter key 'Status' not found in N.md."],
+  ])('is named by section_missing, on both surfaces: %j', async (note, message) => {
+    installNoteVault({ 'N.md': note });
+    const out = await missing({ type: 'frontmatter', target: 'Status' });
+    expect(out.message).toBe(message);
+    expect(out.text).toContain(message);
+  });
+
+  it('does not reach a missing heading that shares its name with a property', async () => {
+    installNoteVault({ 'N.md': '---\nstatus: a\n---\n# H\n' });
+    const { message } = await missing({ type: 'heading', target: 'Status' });
+    expect(message).not.toContain('letter case');
+  });
+});
+
+describe('obsidian_get_note / a Markdown file outside .md', () => {
+  it('full returns the properties and tags its text holds', async () => {
+    installNoteVault({ 'page.mdx': '---\nstatus: draft\ntags: [a]\n---\nBody #b\n' });
+    const res = await runToolContract(obsidianGetNote, {
+      format: 'full',
+      target: { type: 'path', path: 'page.mdx' },
+    });
+    expect(res.structuredContent).toMatchObject({
+      result: { frontmatter: { status: 'draft', tags: ['a'] }, tags: ['a', 'b'] },
+    });
+  });
+
+  it('has a not_text recovery for a file obsidian_open_in_ui refuses', () => {
+    const recovery = obsidianGetNote.errors?.find((e) => e.reason === 'not_text')?.recovery;
+    expect(recovery).toContain('if that fails with `unopenable_path`');
+    expect(obsidianOpenInUi.errors?.map((e) => e.reason)).toContain('unopenable_path');
+  });
 });
