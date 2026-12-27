@@ -982,14 +982,17 @@ describe('obsidian_replace_in_note / notice for a replacement that matched nothi
   });
 
   it('gives each failing replacement its own line, by index, and skips the ones that matched', async () => {
-    const { counts, notice, written } = await replaceIn('foo Kickoff\n', [
+    const { counts, notice, text, written } = await replaceIn('foo Kickoff\n', [
       { search: 'foo', replace: 'bar' },
       { search: 'foo', replace: 'baz' },
       { search: 'kickoff', replace: 'x' },
     ]);
-    expect(notice).toBe(
-      '`replacements[1]` matched nothing. An earlier replacement in this call changed the text it would have matched.\n`replacements[2]` matched nothing. It would have had 1 match with `caseSensitive: false`.',
-    );
+    const second =
+      '`replacements[1]` matched nothing. An earlier replacement in this call changed the text it would have matched.';
+    const third =
+      '`replacements[2]` matched nothing. It would have had 1 match with `caseSensitive: false`.';
+    expect(notice).toBe(`${second}\n${third}`);
+    expect(text).toContain(`> ${second}\n> ${third}`);
     expect(counts).toEqual([
       [0, 1],
       [0, 0],

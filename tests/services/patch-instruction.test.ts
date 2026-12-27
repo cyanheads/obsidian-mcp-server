@@ -195,7 +195,12 @@ describe('v2Instruction', () => {
   it('rejects `json` content that does not parse', () => {
     expect(() =>
       v2Instruction(write({ targetType: 'block', contentType: 'json' }), '{nope'),
-    ).toThrow(expect.objectContaining({ code: JsonRpcErrorCode.ValidationError }));
+    ).toThrow(
+      expect.objectContaining({
+        code: JsonRpcErrorCode.ValidationError,
+        data: expect.objectContaining({ reason: 'json_invalid' }),
+      }),
+    );
   });
 
   /** A `within` splice is literal: the builder supplies the line break on the side facing the list. */

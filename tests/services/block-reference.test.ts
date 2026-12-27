@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { findBlock } from '@/services/obsidian/block-reference.js';
 import { extractSection } from '@/services/obsidian/section-extractor.js';
 import type { NoteJson, PatchInstruction } from '@/services/obsidian/types.js';
-import { installNoteVault } from '../note-vault.js';
+import { installNoteVault, type NoteVault } from '../note-vault.js';
 
 const PATH = 'Notes/a.md';
 const TARGET = { type: 'path', path: PATH } as const;
@@ -184,6 +184,17 @@ describe('a read of a block ID', () => {
 });
 
 describe('a write to a block ID', () => {
+  const patch = (
+    { service }: NoteVault,
+    content: string,
+    extra: Partial<PatchInstruction> = {},
+  ): Promise<string> =>
+    service.patchNote(createMockContext(), TARGET, content, {
+      operation: 'replace',
+      targetType: 'block',
+      target: 'li',
+      ...extra,
+    });
   const write = async (
     note: string,
     content: string,
@@ -191,12 +202,7 @@ describe('a write to a block ID', () => {
     plugin: '5.6.0' | '5.4.0' | '5.0.0' | '4.0.3' = '5.6.0',
   ) => {
     const vault = installNoteVault({ [PATH]: note }, { plugin });
-    await vault.service.patchNote(createMockContext(), TARGET, content, {
-      operation: 'replace',
-      targetType: 'block',
-      target: 'li',
-      ...extra,
-    });
+    await patch(vault, content, extra);
     return vault;
   };
 
@@ -208,7 +214,6 @@ describe('a write to a block ID', () => {
     },
   );
 
-  /** Each `[note, content, note after]`, for an append, then a prepend. */
   it.each<[string, PatchInstruction['operation'], string, string, string]>([
     [
       'appends to a nested item',
@@ -308,9 +313,11 @@ describe('a write to a block ID', () => {
     ['on a heading', '## H ^li\n'],
     ['nowhere', 'text\n'],
   ])('fails with no write for an ID %s', async (_label, note) => {
-    await expect(write(note, 'new')).rejects.toMatchObject({
+    const vault = installNoteVault({ [PATH]: note });
+    await expect(patch(vault, 'new')).rejects.toMatchObject({
       data: { path: PATH, reason: 'section_target_missing' },
     });
+    expect(vault.log.filter((line) => !line.startsWith('GET'))).toEqual([]);
   });
 
   /** What the plugin edits as a read returns it stays with the plugin, whose write is one step. */

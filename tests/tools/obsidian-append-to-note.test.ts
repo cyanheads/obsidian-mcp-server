@@ -900,14 +900,14 @@ describe('obsidian_append_to_note / a block whose ID the note has in another let
       content: ' d',
     });
     const notice = expect.stringContaining('while a link to the ID opens the last one');
-    expect(vault.text('N.md')).toMatch(/^- a\n {2}- b[\s\S]*d[\s\S]*\n\nc \^X\n$/);
+    expect(vault.text('N.md')).toBe('- a\n  - b d ^x\n\nc ^X\n');
     expect(res.structuredContent).toEqual({
       path: 'N.md',
       sectionTargeted: true,
       sectionTarget: 'x',
       created: false,
       previousSizeInBytes: 19,
-      currentSizeInBytes: vault.text('N.md')?.length,
+      currentSizeInBytes: 21,
       notice,
     });
     expect(res.content.map((b) => (b as { text?: string }).text ?? '').join('\n')).toEqual(notice);

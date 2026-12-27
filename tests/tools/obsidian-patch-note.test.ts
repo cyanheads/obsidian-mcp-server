@@ -678,14 +678,17 @@ describe('obsidian_patch_note / what the service writes itself', () => {
   );
 
   it('names the other spelling of a property it creates', async () => {
-    installNoteVault({ 'N.md': '---\nStatus: a\n---\n' });
+    const vault = installNoteVault({ 'N.md': '---\nStatus: a\n---\n' });
     const res = await patch({
       section: { type: 'frontmatter', target: 'status' },
       content: 'b',
       patchOptions: { createTargetIfMissing: true },
     });
-    expect((res.structuredContent as { notice?: string }).notice).toContain('Status');
-    expect(textOf(res)).toContain('Status');
+    expect(vault.text('N.md')).toBe('---\nStatus: a\nstatus: b\n---\n');
+    expect((res.structuredContent as { notice?: string }).notice).toContain(
+      'The note also has `Status`, which differs only in letter case.',
+    );
+    expect(textOf(res)).toContain('The note also has Status, which differs only in letter case.');
   });
 
   it('says on both surfaces when a link to the block ID opens another block', async () => {
