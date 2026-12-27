@@ -693,8 +693,8 @@ export class ObsidianService {
   /**
    * When each call's request budget ({@link CALL_DEADLINE_MS}) runs out, as an
    * epoch time, keyed by the call's `Context` — the one object every handler
-   * hands each service method it calls. Armed by the call's first request; the
-   * entry goes with the context.
+   * hands each service method it calls. Armed by the call's first request, or
+   * its first wait for a turn; the entry goes with the context.
    */
   readonly #callDeadlines = new WeakMap<Context, number>();
 
@@ -3227,7 +3227,7 @@ export class ObsidianService {
     return deadline === undefined ? this.callBudgetMs : deadline - Date.now();
   }
 
-  /** What is left of `ctx`'s call budget, in ms, arming it on the call's first request. */
+  /** What is left of `ctx`'s call budget, in ms, arming it on the call's first request or wait for a turn. */
   #callRemainingMs(ctx: Context): number {
     let deadline = this.#callDeadlines.get(ctx);
     if (deadline === undefined) {

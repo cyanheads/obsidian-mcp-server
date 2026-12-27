@@ -120,7 +120,7 @@ export const obsidianOpenInUi = tool('obsidian_open_in_ui', {
     {
       reason: 'unopenable_path',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Obsidian would open or create a different file for this path: the name of the file or of a folder holds a `#`, which Obsidian reads as the start of a link to a heading, or it has a name that starts with a dot, which Obsidian does not index, or it is an existing file without an extension. Nothing was sent.',
+      when: 'Obsidian would open or create a different file for this path: the name of the file or of a folder holds a `#`, which Obsidian reads as the start of a link to a heading, or, with `failIfMissing: false`, it has a name that starts with a dot, which Obsidian does not index, or it is an existing file without an extension. Nothing was sent. With `failIfMissing: true`, a path Obsidian does not list, any dot-name included, fails with `note_missing` instead.',
       recovery:
         'Read the file with obsidian_get_note and `format: "content"`, or create it with obsidian_write_note. To open it in Obsidian, it needs a path without `#`, no name that starts with a dot, and an extension.',
     },
