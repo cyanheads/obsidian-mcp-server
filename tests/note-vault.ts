@@ -6,10 +6,11 @@
  * as 5.0.0 does):
  *
  * - The disk folds names (letter case, full case folding, NFC and NFD), and the
- *   raw `GET`, `HEAD`, and `DELETE` go to the disk. Note JSON, by `GET` or
- *   `HEAD`, goes to Obsidian's index, which needs the exact path and serves
- *   cached text without a byte-order mark. A listing shows the index too: one
- *   level, folders with a trailing slash, 404 for a folder it doesn't hold.
+ *   raw `GET` and `HEAD` go to the disk, as `DELETE` does on 4.x. Note JSON, by
+ *   `GET` or `HEAD`, goes to Obsidian's index, which needs the exact path and
+ *   serves cached text without a byte-order mark. A section write looks its file
+ *   up there too, and so does `DELETE` from 5.0.0. A listing shows the index:
+ *   one level, folders with a trailing slash, 404 for a folder it doesn't hold.
  *   The index holds no name that starts with a dot, and names a file in NFC
  *   with its no-break spaces plain.
  * - Note JSON has the properties and tags of a `.md` file only, and takes the
@@ -37,6 +38,10 @@
  *   at `#`; a name is looked up across the vault with letter case ignored, one
  *   with no dot or no match as a `.md` note; and an empty file is created when
  *   nothing matches, under the disk's own spelling of its folders.
+ *
+ * Two things differ from the plugin. A section write adds its content whatever
+ * its `operation` says, so a test of a replace reads the request, not the file.
+ * A listing keeps the order the files were stored in, where the plugin sorts.
  *
  * @module tests/note-vault
  */
@@ -149,11 +154,13 @@ function frontmatterOf(text: string): Record<string, unknown> {
 
 const isNote = (name: string) => /\.md$/i.test(name);
 
-/** The text strings of an exact `tags` list, then the inline tags, each once: all the plugin reports. */
+/** The text strings of an exact `tags` list, less a leading `#`, then the inline tags, each once: all the plugin reports. */
 function tagsOf(text: string, frontmatter: Record<string, unknown>): string[] {
-  const listed = Array.isArray(frontmatter.tags) ? (frontmatter.tags as unknown[]) : [];
+  const listed = (Array.isArray(frontmatter.tags) ? (frontmatter.tags as unknown[]) : [])
+    .filter((tag) => typeof tag === 'string' && tag !== '')
+    .map((tag) => String(tag).replace(/^#/, ''));
   const inline = [...text.matchAll(/(?<=^|\s)#([\w/-]+)/g)].map((m) => m[1] as string);
-  return [...new Set([...listed.filter((tag) => typeof tag === 'string'), ...inline])];
+  return [...new Set([...listed, ...inline])];
 }
 
 /**
@@ -381,7 +388,9 @@ export function installNoteVault(
       // A JSON value goes to the disk serialized, which 5.5.0 and later then fail to hash. None is appended.
       if (method === 'POST') return json(400, { errorCode: 40010, message: 'Text is required.' });
       store(name, JSON.stringify(JSON.parse(request.body)));
-      return conditional ? json(500, { errorCode: 50000, message: 'Error' }) : json(204, null);
+      return conditional
+        ? json(500, { errorCode: 50000, message: 'Error' })
+        : mockResponse(null, { status: 204 });
     }
     // Where no file is, the plugin takes such a name for the start of a section address.
     const reserved = /(?:^|\/)(?:block|heading|frontmatter)(?:\/|$)/.test(name);
@@ -461,7 +470,7 @@ export function installNoteVault(
           content: string;
           target: unknown;
         };
-        if (!file) return NOT_FOUND();
+        if (!indexed(name)) return NOT_FOUND();
         await readThenWrite(name, (text) => {
           const id = typeof target === 'string' ? text.indexOf(` ^${target}`) : -1;
           return id === -1 ? text + content : text.slice(0, id) + content + text.slice(id);
@@ -469,7 +478,7 @@ export function installNoteVault(
         return mockResponse(null, { status: 200 });
       }
       case 'DELETE':
-        if (!file) return NOT_FOUND();
+        if (!(plugin === '4.0.3' ? file : indexed(name))) return NOT_FOUND();
         disk.delete(onDisk(name));
         return mockResponse(null, { status: 204 });
       default:
