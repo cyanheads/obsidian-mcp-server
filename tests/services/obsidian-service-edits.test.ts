@@ -606,6 +606,11 @@ describe('a file an edit cannot decode and write back', () => {
       expect(vault.requests.filter((r) => r.method !== 'GET' && r.method !== 'HEAD')).toHaveLength(
         1,
       );
+      // An append to a file that ends inside a line starts a new one.
+      const before = new TextDecoder().decode(FILES[name].bytes);
+      const breaks = label === 'an append' && !before.endsWith('\n');
+      const after = new TextDecoder().decode(vault.bytes(name));
+      expect(after).toBe(`${before}${breaks ? '\n' : ''}more`);
     });
   });
 

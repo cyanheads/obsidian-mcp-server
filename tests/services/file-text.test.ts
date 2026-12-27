@@ -43,7 +43,7 @@ describe('byteTraits', () => {
 
 describe('textTraits, for a file seen only as decoded text', () => {
   it.each(Object.entries(FILES))('finds the NUL bytes of %s', (_name, { bytes }) => {
-    expect(textTraits(new TextDecoder().decode(bytes)).nul).toBe(byteTraits(bytes).nul);
+    expect(textTraits(new TextDecoder().decode(bytes)).nul).toBe(bytes.includes(0));
   });
 
   it('counts a U+FFFD as a byte that did not decode, since the text cannot tell them apart', () => {
