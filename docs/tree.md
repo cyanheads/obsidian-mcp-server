@@ -1,6 +1,6 @@
 # obsidian-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 06:27:45
+Generated on: 2026-12-27 03:28:16
 
 ```text
 obsidian-mcp-server/
@@ -27,6 +27,7 @@ obsidian-mcp-server/
 │   ├── 3.0.x/
 │   ├── 3.1.x/
 │   ├── 3.10.x/
+│   ├── 3.11.x/
 │   ├── 3.2.x/
 │   ├── 3.3.x/
 │   ├── 3.4.x/
@@ -165,11 +166,21 @@ obsidian-mcp-server/
 │   │   └── tools/
 │   │       └── definitions/
 │   │           ├── _shared/
+│   │           │   ├── folder-spelling.ts
+│   │           │   ├── frontmatter-notices.ts
 │   │           │   ├── limit.ts
+│   │           │   ├── look-again.ts
 │   │           │   ├── markdown.ts
+│   │           │   ├── note-path.ts
+│   │           │   ├── open-new-file.ts
+│   │           │   ├── open-path.ts
 │   │           │   ├── regex-safety.ts
+│   │           │   ├── replace-match.ts
+│   │           │   ├── require-note.ts
 │   │           │   ├── schemas.ts
-│   │           │   └── suggest-paths.ts
+│   │           │   ├── section-notices.ts
+│   │           │   ├── suggest-paths.ts
+│   │           │   └── whole-file-write.ts
 │   │           ├── index.ts
 │   │           ├── obsidian-append-to-note.tool.ts
 │   │           ├── obsidian-delete-note.tool.ts
@@ -180,6 +191,7 @@ obsidian-mcp-server/
 │   │           ├── obsidian-list-tags.tool.ts
 │   │           ├── obsidian-manage-frontmatter.tool.ts
 │   │           ├── obsidian-manage-tags.tool.ts
+│   │           ├── obsidian-move-note.tool.ts
 │   │           ├── obsidian-open-in-ui.tool.ts
 │   │           ├── obsidian-patch-note.tool.ts
 │   │           ├── obsidian-replace-in-note.tool.ts
@@ -187,14 +199,20 @@ obsidian-mcp-server/
 │   │           └── obsidian-write-note.tool.ts
 │   ├── services/
 │   │   └── obsidian/
+│   │       ├── block-reference.ts
+│   │       ├── body-scan.ts
+│   │       ├── file-text.ts
+│   │       ├── frontmatter-editor.ts
 │   │       ├── frontmatter-ops.ts
 │   │       ├── jsonlogic-deps.d.ts
 │   │       ├── jsonlogic-evaluator.ts
 │   │       ├── jsonlogic-worker.ts
 │   │       ├── markdown-blocks.ts
+│   │       ├── note-turns.ts
 │   │       ├── obsidian-service.ts
 │   │       ├── patch-instruction.ts
 │   │       ├── path-policy.ts
+│   │       ├── section-change.ts
 │   │       ├── section-extractor.ts
 │   │       ├── simple-search.ts
 │   │       └── types.ts
@@ -228,11 +246,17 @@ obsidian-mcp-server/
 │   │   ├── obsidian-tags.test.ts
 │   │   └── obsidian-vault-note.test.ts
 │   ├── services/
+│   │   ├── block-reference.test.ts
+│   │   ├── file-text.test.ts
+│   │   ├── frontmatter-editor.test.ts
 │   │   ├── frontmatter-ops.test.ts
 │   │   ├── jsonlogic-evaluator.test.ts
+│   │   ├── note-turns.test.ts
 │   │   ├── obsidian-service-base-url.test.ts
 │   │   ├── obsidian-service-close.test.ts
+│   │   ├── obsidian-service-edits.test.ts
 │   │   ├── obsidian-service-error-containment.test.ts
+│   │   ├── obsidian-service-move.test.ts
 │   │   ├── obsidian-service-patch-format.test.ts
 │   │   ├── obsidian-service-path-policy.test.ts
 │   │   ├── obsidian-service-timeout.test.ts
@@ -241,11 +265,17 @@ obsidian-mcp-server/
 │   │   ├── obsidian-service.test.ts
 │   │   ├── patch-instruction.test.ts
 │   │   ├── path-policy.test.ts
+│   │   ├── section-change.test.ts
 │   │   ├── section-extractor.test.ts
 │   │   └── simple-search-simulator.test.ts
 │   ├── tools/
 │   │   ├── _shared/
-│   │   │   └── limit.test.ts
+│   │   │   ├── folder-spelling.test.ts
+│   │   │   ├── limit.test.ts
+│   │   │   ├── note-path.test.ts
+│   │   │   ├── open-path.test.ts
+│   │   │   ├── replace-match.test.ts
+│   │   │   └── whole-file-write.test.ts
 │   │   ├── obsidian-append-to-note.test.ts
 │   │   ├── obsidian-delete-note.test.ts
 │   │   ├── obsidian-execute-command.test.ts
@@ -255,6 +285,7 @@ obsidian-mcp-server/
 │   │   ├── obsidian-list-tags.test.ts
 │   │   ├── obsidian-manage-frontmatter.test.ts
 │   │   ├── obsidian-manage-tags.test.ts
+│   │   ├── obsidian-move-note.test.ts
 │   │   ├── obsidian-open-in-ui.test.ts
 │   │   ├── obsidian-patch-note.test.ts
 │   │   ├── obsidian-replace-in-note.test.ts
@@ -264,9 +295,11 @@ obsidian-mcp-server/
 │   │   ├── path-error-contracts.test.ts
 │   │   ├── periodic-error-contracts.test.ts
 │   │   └── suggest-paths.test.ts
+│   ├── file-samples.ts
 │   ├── helpers.test.ts
 │   ├── helpers.ts
-│   └── instructions.test.ts
+│   ├── instructions.test.ts
+│   └── note-vault.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

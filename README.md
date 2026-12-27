@@ -1,13 +1,13 @@
 <div align="center">
   <h1>obsidian-mcp-server</h1>
   <p><b>Read, write, search, and surgically edit Obsidian vault notes, tags, and frontmatter via MCP. STDIO or Streamable HTTP.</b>
-  <div>14 Tools • 3 Resources</div>
+  <div>15 Tools • 3 Resources</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-3.10.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/obsidian-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/obsidian-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/obsidian-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-3.11.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/obsidian-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/obsidian-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/obsidian-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -23,7 +23,7 @@
 
 ## Overview
 
-Your Obsidian vault, through the Local REST API plugin. Read, search, and write notes, edit a single heading, block, or frontmatter field in place, and manage tags, with folder-scoped read/write permissions built in.
+Your Obsidian vault, through the Local REST API plugin. Read, search, write, and move notes, edit a single heading, block, or frontmatter field in place, and manage tags, with folder-scoped read/write permissions built in.
 
 ### Tools
 
@@ -35,10 +35,11 @@ Your Obsidian vault, through the Local REST API plugin. Read, search, and write 
 | `obsidian_search_notes` | Search by text, JSONLogic, or BM25-ranked Omnisearch when that plugin is reachable and reads are unscoped |
 | `obsidian_write_note` | Create a note, replace one section, or overwrite a whole file with `overwrite: true` |
 | `obsidian_append_to_note` | Append to a note (creating it if missing) or to one heading, block, or frontmatter field |
-| `obsidian_patch_note` | Append, prepend, or replace against one heading, block reference, or frontmatter field |
+| `obsidian_patch_note` | Append to, prepend to, replace, rename, or delete one heading or block reference; append to, prepend to, or replace one frontmatter field |
 | `obsidian_replace_in_note` | Literal or regex search-replace inside one note, body-only by default |
-| `obsidian_manage_frontmatter` | Get, set, or delete one frontmatter key |
+| `obsidian_manage_frontmatter` | Get, set, delete, or rename one frontmatter property |
 | `obsidian_manage_tags` | Add, remove, or list a note's tags in frontmatter, inline, or both |
+| `obsidian_move_note` | Move or rename a note or any other file, with Obsidian updating the links to it |
 | `obsidian_delete_note` | Permanently delete a note, optionally after the user confirms (`OBSIDIAN_DELETE_ELICITATION`) |
 | `obsidian_open_in_ui` | Open a file in the Obsidian app, optionally in a new pane |
 | `obsidian_list_commands` | List command-palette commands (opt-in via `OBSIDIAN_ENABLE_COMMANDS`) |
@@ -60,15 +61,17 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 
 ### `obsidian_get_note` <sub>tool</sub>
 
-- `target` is a vault `path`, the `active` file, or a `periodic` note (`daily` through `yearly`, optional `date`); `format` is `content`, `full`, `document-map`, or `section`, and `full` takes `includeLinks: true` for vault-internal outgoing links
+- `target` is a vault `path`, the `active` file, or a `periodic` note (`daily` through `yearly`, optional `date`); `format` is `content`, `full`, `document-map`, or `section`, and `full` takes `includeLinks: true` for vault-internal outgoing links and `backlinks`, the files that link to the note (left out with a notice under `OBSIDIAN_READ_PATHS` or `OBSIDIAN_DENY_PATHS`)
+- When the YAML block doesn't parse, `full` says so in a `notice`, and `document-map` and a frontmatter `section` read fail with `frontmatter_invalid`
 - `result.format` discriminates the payload; a `section` read that matches several headings targets a top-level heading when one matches, otherwise the first match in document order, and lists every full path in `candidates`
-- A `path` with no exact match but one case-insensitive match in its folder reads that file: `result.path` is the real name, `requestedPath` the one sent, and a `notice` names both
+- A `path` with no exact match reads the one file that matches it when letter case and accent encoding are ignored, folder names included: `result.path` is the real name, `requestedPath` the one sent, and a `notice` names both
+- A file whose name, or a folder in its path, starts with a dot is read by `content` only, with a `notice` that its letter case wasn't checked
 
 ---
 
 ### `obsidian_list_notes` <sub>tool</sub>
 
-- Walks from `path` (default vault root) to `depth` 1–20 (default 2), filtered by `extension` and `nameRegex` (≤256 chars); a folder that fails `nameRegex` is not walked
+- Walks from `path` (default vault root) to `depth` 1–20 (default 2), filtered by `extension` and `nameRegex` (≤256 chars); a folder that fails `nameRegex` is not walked, and a `notice` counts the folders skipped that way
 - Returns `entries[]` (`file` / `directory`), `totals`, `appliedFilters`, and `nextCursor`; caller-sized pages take `limit` (default 200, max 10,000, clamped with a notice by default) and resume via `cursor`. Early stops set `excluded` (`reason: "entry_cap"` with `cap` when a page fills, or `reason: "call_budget"` with `budgetMs` when the call budget runs low mid-walk) alongside `nextCursor`; folders stopped by `depth` carry `truncated: true`
 - With `OBSIDIAN_READ_PATHS` or `OBSIDIAN_DENY_PATHS` set, a listing holds only readable entries and the folders leading to the scope; those folders are walked and accepted as `path`, and a denied folder is absent at every depth
 
@@ -84,7 +87,7 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 
 ### `obsidian_search_notes` <sub>tool</sub>
 
-- `mode: "text"` requires every space-separated token of `query` as a case-insensitive substring of the filename or body (quotes are literal), shaped by `contextLength` (default 100), `pathPrefix`, and `maxMatchesPerHit` (default 10); `mode: "jsonlogic"` evaluates a `logic` tree over `path`, `content`, `frontmatter.<key>`, `tags`, and `stat` (plus `links`, `backlinks`, and `unresolvedLinks` on plugin versions that provide them, and not under `OBSIDIAN_READ_PATHS` or `OBSIDIAN_DENY_PATHS`), with `glob` / `regexp` taking `[PATTERN, VALUE]`
+- `mode: "text"` requires every space-separated token of `query` as a case-insensitive substring of the filename or body (quotes are literal), shaped by `contextLength` (default 100), `pathPrefix` (a string prefix, ignoring letter case and slash style; `Projects/` limits it to that folder), and `maxMatchesPerHit` (default 10); `mode: "jsonlogic"` evaluates a `logic` tree over `path`, `content`, `frontmatter.<key>`, `tags`, and `stat` (plus `links`, `backlinks`, and `unresolvedLinks` on plugin versions that provide them, and not under `OBSIDIAN_READ_PATHS` or `OBSIDIAN_DENY_PATHS`), with `glob` / `regexp` taking `[PATTERN, VALUE]`
 - `result.mode` discriminates the payload; every mode reports `totalCount`, `limit` (default 50, max 500, clamped with a notice by default), and pages via `cursor` / `nextCursor`, and a text hit clipped to `maxMatchesPerHit` carries `truncated` and `totalMatches`
 - `mode: "omnisearch"` (BM25 ranking, typo tolerance, PDF/OCR via Text Extractor, quoted phrases, `-exclusion`, `path:` / `ext:` filters) is offered only when the Omnisearch plugin answered at startup and neither `OBSIDIAN_READ_PATHS` nor `OBSIDIAN_DENY_PATHS` is set. It keeps its top 50 hits; `path:`, `ext:`, and plain terms apply before that cap, quoted phrases and `-exclusion` after it. `truncated: true` marks a result the cap may have cut, with `truncatedReason` `cap_reached` or `filtered_after_cap`. Omnisearch locates `matches` for its first 10 hits only, and a note it adds because it embeds a hit has `score` 0
 
@@ -93,7 +96,8 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 ### `obsidian_write_note` <sub>tool</sub>
 
 - `target` and `content`, with optional `section` and `contentType` (`markdown` / `json`); a whole-file write to an existing note fails with `file_exists` unless `overwrite: true`
-- On a case-insensitive filesystem (macOS, Windows), a whole-file write to a path that differs from an existing note only in letter case fails with `case_variant_exists` and writes nothing; `existingPath` names that note when the parent folder's listing shows exactly one case match, and is omitted when several match or when a file Obsidian does not index (a dot-file) sits at the path
+- On a case-insensitive filesystem (macOS, Windows), a whole-file write, `overwrite: true` included, to a path that differs from an existing note only in letter case or accent encoding, in a folder name or the file name, fails with `case_variant_exists` and writes nothing; `existingPath` names that note when the folder listings show exactly one match
+- A new file goes into an existing folder under the vault's own spelling: `path` returns the real path, and `notice` names both when they differ. If that folder held no file yet, Obsidian also keeps the file under the spelling sent until it restarts, and `notice` says so. A new name without an extension gets a `notice` naming the `.md` path
 - With `section`, replaces only that heading, block, or frontmatter field and keeps the heading line; output reports `created`, `sectionTargeted`, and the resolved `sectionTarget`
 
 ---
@@ -101,38 +105,54 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 ### `obsidian_append_to_note` <sub>tool</sub>
 
 - Without `section`, appends to the file or creates it (`created: true`); with `section`, appends to that heading, block, or frontmatter field of an existing note, and `createTargetIfMissing: true` creates the section
-- A section append whose content is already at the target fails with `content_preexists`; block targets add no separator, so start `content` with a newline if you want one
-- A whole-file append to a path that differs from an existing note only in letter case fails with `case_variant_exists` on a case-insensitive filesystem, with `existingPath` naming that note when the parent folder's listing shows exactly one case match
+- A heading or block append whose content is already at the target fails with `content_preexists` (a repeated append to a property adds the entry again); block targets add no separator, so start `content` with a newline if you want one
+- On a case-insensitive filesystem, a whole-file append to a path that differs from an existing note only in letter case or accent encoding, in a folder name or the file name, fails with `case_variant_exists`, with `existingPath` naming that note when the folder listings show exactly one match
+- A new file is placed and reported as `obsidian_write_note` does it, with the same `notice`
 
 ---
 
 ### `obsidian_patch_note` <sub>tool</sub>
 
-- `operation: "append" | "prepend" | "replace"` against one `section` of an existing note; `patchOptions` takes `createTargetIfMissing`, `applyIfContentPreexists`, and `trimTargetWhitespace` (plugin v4.x only)
-- Echoes the resolved `section` and `operation`; a repeat of content already at the target fails with `content_preexists` unless `applyIfContentPreexists: true`
+- `operation: "append" | "prepend" | "replace" | "rename" | "delete"` against one `section` of an existing note. `content` is required for every operation but `delete`, which takes none. `patchOptions` takes `createTargetIfMissing`, `applyIfContentPreexists`, and `trimTargetWhitespace` (plugin v4.x only)
+- `rename` changes a heading's text or a block's ID and returns the new locator in `section`; `delete` removes a heading with its whole section, or a block with its ID. Both take a heading by its full path only, and links to the old name aren't updated. A frontmatter field fails with `operation_unsupported` (use `obsidian_manage_frontmatter`), and a block that shares its lines with other text can't be deleted (`nested_block`)
+- Echoes the resolved `section` and `operation`; a repeat of content already at a heading or block fails with `content_preexists` unless `applyIfContentPreexists: true` (a repeated append to a property adds the entry again)
+- When the note has a block ID more than once, letter case ignored, a write here or with `section` in the two tools above goes to the block a read returns, and a `notice` says when a link to the ID opens another one
 
 ---
 
 ### `obsidian_replace_in_note` <sub>tool</sub>
 
 - `replacements[]` run in order, each over the previous one's output; each takes `useRegex` (≤1024 chars), `caseSensitive` (default `true`), `wholeWord`, `flexibleWhitespace` (literal mode only), and `replaceAll` (default `true`)
-- Returns `totalReplacements` and `perReplacement[]` with `bodyCount` / `frontmatterCount`
+- `wholeWord` rejects a match that cuts a word in two, in any script: `Jos` misses `José`, and `C++` matches. Chinese, Japanese, Korean, Thai, Lao, Khmer, and Burmese text isn't split into words, so `東京` misses `東京都`
+- Returns `totalReplacements` and `perReplacement[]` with `bodyCount` / `frontmatterCount`; a replacement that matched nothing gets a line in `notice`: what would have matched, with its match count, or the checks that found nothing
 - `scope: "body"` (default) leaves frontmatter byte-identical; `"frontmatter"` and `"both"` re-parse the YAML afterward and write nothing if it breaks (`frontmatter_invalid`)
 
 ---
 
 ### `obsidian_manage_frontmatter` <sub>tool</sub>
 
-- `operation: "get" | "set" | "delete"` on one `key`; `set` requires a JSON-typed `value`
-- `get` returns `exists` and `value` (`null` when absent); `set` and `delete` return the full `frontmatter` after the change, and a `set` or `delete` against unparseable YAML fails with `frontmatter_invalid` without writing
+- `operation: "get" | "set" | "delete" | "rename"` on one `key`; `set` requires a JSON-typed `value`, `rename` a `newKey`
+- A write changes that property alone, and every other line keeps its text, comments included; `rename` keeps the value, its place, and its comment
+- `get` returns `exists` and `value` (`null` when absent); the others return the full `frontmatter` after the change
+- When the YAML doesn't parse, every operation fails with `frontmatter_invalid`, as does a write that would change how another property reads; nothing is written
 
 ---
 
 ### `obsidian_manage_tags` <sub>tool</sub>
 
-- `operation: "add" | "remove" | "list"` with `tags`; `location: "frontmatter"` (default, the `tags:` array), `"inline"` (body `#tag`; `add` appends at end of file), or `"both"`
+- `operation: "add" | "remove" | "list"` with `tags`; `location: "frontmatter"` (default, the `tags` property, its name in any letter case), `"inline"` (body `#tag`; `add` appends at end of file), or `"both"`
+- Tags match exactly, letter case included; `notice` names a tag the note has only in another letter case, and says when the YAML block doesn't parse
 - `add` / `remove` report `applied`, `skipped`, and the resulting `tags`; `add` validates tags against Obsidian's tag grammar and rejects invalid tags (such as all-digit tokens or whitespace) with `invalid_tag` before writing, while `remove` stays lenient; `list` returns `frontmatter`, `inline`, and `all`
 - Inline detection follows Obsidian's tag grammar: code, wikilinks, images, link destinations, HTML, and math are skipped, and `%% … %%` comments are read
+
+---
+
+### `obsidian_move_note` <sub>tool</sub>
+
+- Moves one file, not a folder: `target` is a vault `path`, the `active` file, or a `periodic` note, and `destination` is the full path with the file's own extension, or a folder ending in `/` to keep the filename. Missing folders are created, and an existing one keeps the vault's own spelling, named in `notice`
+- Never overwrites: a taken destination fails with `file_exists` or `case_variant_exists`. To change only the letter case of a filename, move it to a temporary name first
+- Returns `path`, `previousPath`, and `linkingNoteCount`, with a `notice` when links may still use the old name. Links in canvases are updated too, but not counted
+- Needs Local REST API 4.1.0 or later and Obsidian's automatic link updating (see [Prerequisites](#prerequisites)); disabled under any path list or `OBSIDIAN_READ_ONLY`
 
 ---
 
@@ -140,6 +160,7 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 
 - Takes a `target` (path, active file, or periodic note) and checks it against the write scope first; a folder path fails with `path_is_directory`. There is no API-level undo, only Obsidian's local trash
 - The path must match exactly, letter case included, even on a case-insensitive filesystem. A different-case or extension-less spelling fails `note_missing` before anything is deleted, naming the near matches in `suggestions`
+- Files whose path holds a name starting with a dot are refused, since Obsidian doesn't index them
 - By default the note is deleted on the first call, with no confirmation; `OBSIDIAN_WRITE_PATHS`, `OBSIDIAN_DENY_PATHS`, and `OBSIDIAN_READ_ONLY` bound what it can reach
 - With `OBSIDIAN_DELETE_ELICITATION=true`, the first call answers with a confirmation request naming the path and byte size, and the note is deleted only after the user accepts. Declining fails with `cancelled`, and a client without elicitation support cannot delete
 - In that mode an answer counts only against the single-use consent record stored when the prompt was shown, bound to the caller, the path, and the note's content then. A pre-supplied or replayed answer, or one given after the note changed, gets a fresh prompt instead
@@ -151,7 +172,10 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 
 - `path`, `failIfMissing` (default `true`), and `newLeaf` (open in a split pane); with `failIfMissing: false` a missing file is created, which needs write access
 - `createdIfMissing` reports which branch ran
-- A case-mismatched `path` with one case-insensitive match opens that file instead of creating another, reporting the path sent as `requestedPath` with a `notice`
+- A `path` with no exact match opens the one file that matches it when letter case and accent encoding are ignored, folder names included, reported with `requestedPath` and a `notice`
+- Obsidian creates only `.md`, `.canvas`, and `.base` files, so any other missing path stands for that path plus `.md`
+- A `path` can end in a link to a heading or block, with the extension before the `#`: `Plan.md#Goals` or `Plan.md#^id` opens `Plan.md` at that place. Obsidian doesn't say whether it found the place, and no file is created from such a path
+- A file or folder name with a `#`, a dot-name, or an existing file without an extension fails with `unopenable_path`; a create that puts no file at the path fails with `not_created`
 
 ---
 
@@ -173,7 +197,8 @@ The [`obsidian-guide`](./skills/obsidian-guide/SKILL.md) skill, loaded by plugin
 ### `obsidian://vault/{+path}` <sub>resource</sub>
 
 - `{+path}` captures everything after `/vault/`, slashes included; literal and percent-encoded paths resolve to the same note
-- Returns `path`, `content`, `frontmatter`, `tags`, and `stat`, the same shape as `obsidian_get_note` with `format: "full"`; failures are `path_forbidden`, `note_missing`, or `path_is_directory`
+- Returns `path`, `content`, `frontmatter`, `tags`, and `stat`, the same shape as `obsidian_get_note` with `format: "full"`; failures are `path_forbidden`, `note_missing`, `path_is_directory`, `path_traversal`, or `not_text`
+- `notice` says when the YAML block doesn't parse
 
 ---
 
@@ -196,18 +221,20 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Obsidian-specific:
 
-- Typed client for the [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) plugin; section writes speak markdown-patch 2.0 to plugin v5.0 and later and 1.x to v4.x, chosen from the reported plugin version
-- Heading targets take a full `Parent::Child` path or a bare leaf name; both reads and writes prefer a top-level heading when one matches, while writes reject ambiguous bare leaves, repeated full paths, and `createTargetIfMissing` under a repeated deepest existing ancestor with `ambiguous_section` and its `candidates`. On plugin v5.0 and later, content added to a heading is set off by a blank line (a list item continues an adjacent list), and a heading inside it must sit below the section's level (`heading_outside_section`). A heading write is refused with `repeated_link_definition` when a link reference definition that repeats an earlier label sits above where its section ends (for the last section, above its heading), since the plugin's parser drops it and misplaces every heading below it
+- Typed client for the [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) plugin; heading and block writes use markdown-patch 2.0 on plugin v5.0 and later and 1.x on v4.x, chosen from the reported plugin version, while the server edits frontmatter properties, renames, and deletes itself
+- Heading targets take a full `Parent::Child` path or a bare leaf name; both reads and writes prefer a top-level heading when one matches, while writes reject ambiguous bare leaves, repeated full paths, and `createTargetIfMissing` under a repeated deepest existing ancestor with `ambiguous_section` and its `candidates`; `rename` and `delete` take the full path only. On plugin v5.0 and later, content added to a heading is set off by a blank line (a list item continues an adjacent list), and a heading inside it must sit below the section's level (`heading_outside_section`). A heading append, prepend, or replace is refused with `repeated_link_definition` when a link reference definition that repeats an earlier label sits above where its section ends (for the last section, above its heading), since the plugin's parser drops it and misplaces every heading below it
 - Folder-scoped read/write permissions, a deny list that withholds paths from both, a read-only switch, and an opt-in command-palette pair (see [Path policy](#path-policy)); server-level `instructions` on `initialize` report the active policy
-- `obsidian_get_note` and `obsidian_open_in_ui` retry a case-mismatched path against the real filename, disclosed as `requestedPath` plus a `notice`, and add `Did you mean` suggestions to a miss; writes and deletes match the exact path
+- `obsidian_get_note` and `obsidian_open_in_ui` retry a path with no exact match against the vault's own spelling, folder names included, disclosed as `requestedPath` plus a `notice`, and add `Did you mean` suggestions to a miss; writes, moves, and deletes never substitute one file for another
+- Edits to one note run one at a time, so parallel calls keep every change; edits to different notes run in parallel. On Local REST API 5.5.0 and later, an edit that meets a change from another program is re-applied to the changed note or fails with `conflict`
+- Edits need UTF-8 text: PDFs, images, other binary files, and text in other encodings fail with `not_text` and are left unchanged, as does a read of a file that holds no text. Delete, move, and whole-file overwrite take any file
 - Regex inputs are capped (`nameRegex` at 256 chars, `useRegex` at 1024) and rejected with `regex_unsafe` when they nest quantifiers
-- Backlinks have no dedicated tool; `obsidian_search_notes` in `jsonlogic` mode finds them with `{"regexp": ["\\[\\[Target Note(\\\\?\\||#|\\]\\])", {"var": "content"}]}`, which also matches the table-safe `[[Target Note\|Alias]]`
+- `obsidian_get_note` with `format: "full"` and `includeLinks: true` lists the links into and out of one note. Under `OBSIDIAN_READ_PATHS` or `OBSIDIAN_DENY_PATHS`, where backlinks are left out, `obsidian_search_notes` finds wikilinks by body text with the `regexp` in its `link_fields_unavailable` recovery
 
 Agent-friendly output:
 
 - Recovery-guided errors: every declared failure carries a `reason`, a JSON-RPC code, and a `recovery.hint` written for that case
-- Size deltas: every mutating tool returns `previousSizeInBytes` / `currentSizeInBytes`, so a caller can spot an accidental clobber without a follow-up read
-- Ambiguity surfaced as data: shared heading names return `candidates`, and tag operations report `applied` vs. `skipped`
+- Size deltas: every tool that edits or deletes a note returns `previousSizeInBytes` / `currentSizeInBytes`, so a caller can spot an accidental clobber without a follow-up read
+- Ambiguity surfaced as data: shared heading names return `candidates`, tag operations report `applied` vs. `skipped`, and a property or tag the note has only in another letter case is named in a `notice` or in the error
 - Discriminated output contracts: `format` on `obsidian_get_note`, `mode` on `obsidian_search_notes`, `operation` on `obsidian_manage_frontmatter` and `obsidian_manage_tags`
 
 ## Getting started
@@ -239,8 +266,9 @@ Generate the key in Obsidian under **Settings → Community Plugins → Local RE
 - The [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) plugin, v4.0.0 or later, enabled in your vault. Its API key is `OBSIDIAN_API_KEY`.
 - The server defaults to `http://127.0.0.1:27123`, so enable **"Non-encrypted (HTTP) Server"** in the plugin settings, or set `OBSIDIAN_BASE_URL=https://127.0.0.1:27124` for the always-on HTTPS port (its self-signed cert is accepted while `OBSIDIAN_VERIFY_SSL=false`, the default).
 - Periodic-note targets work natively on plugin v5.0.1 and earlier. From v5.0.2 they need the [periodic-notes API extension](https://github.com/coddingtonbear/obsidian-local-rest-api-periodic-notes); without it they fail with `periodic_unsupported`.
-- On plugin v4.x, heading section writes to a note with CRLF (Windows) line endings land mid-line: the plugin's markdown-patch 1.x engine misplaces them, and the server can't correct it. Plugin v5.0 and later handle CRLF notes.
+- On plugin v4.x, appends, prepends, and replaces of a heading section in a note with CRLF (Windows) line endings land mid-line: the plugin's markdown-patch 1.x engine misplaces them, and the server can't correct it. Plugin v5.0 and later handle CRLF notes.
 - Plugin v6.0 drops markdown-patch 1.x, which two table-row writes (`contentType: "json"`) still use: rows under a heading, and rows through a block ID on its own line below the table. On v6.0, target the table by an ID on its last row.
+- `obsidian_move_note` needs plugin v4.1.0 or later, and Obsidian's **Settings → Files and links → Automatically update internal links** turned on. With it off, a move that affects links opens a dialog in Obsidian, and links keep the old name until someone answers it.
 - With `OBSIDIAN_DELETE_ELICITATION=true`, an MCP client that supports elicitation and renders its form, to use `obsidian_delete_note`. Every other tool, and the default delete, works without it.
 
 ## Configuration
@@ -250,7 +278,7 @@ Generate the key in Obsidian under **Settings → Community Plugins → Local RE
 | `OBSIDIAN_API_KEY` | **Required.** Bearer token for the Local REST API plugin. | — |
 | `OBSIDIAN_BASE_URL` | Local REST API base URL; `https://127.0.0.1:27124` is the always-on HTTPS port. A trailing slash is stripped. When nothing answers, calls fail with `obsidian_unreachable`. | `http://127.0.0.1:27123` |
 | `OBSIDIAN_VERIFY_SSL` | Verify the plugin's TLS certificate. Off by default for its self-signed cert; the relaxation applies only to an `https:` `OBSIDIAN_BASE_URL`. With `true`, an untrusted cert fails calls with `certificate_rejected`. | `false` |
-| `OBSIDIAN_REQUEST_TIMEOUT_MS` | Milliseconds (at most 2147483647) one request attempt, headers and body, may take. `GET`, `PUT`, and `DELETE` requests retry a timed-out attempt; all the requests of one tool call share a 45 s budget (or this value, when longer), so at the default a stalled Obsidian fails the call with `obsidian_timeout` before a typical MCP client's 60 s request timeout. | `30000` |
+| `OBSIDIAN_REQUEST_TIMEOUT_MS` | Milliseconds (at most 2147483647) one request attempt, headers and body, may take. `GET`, `HEAD`, `PUT`, and `DELETE` requests retry a timed-out attempt; all the requests of one tool call share a 45 s budget (or this value, when longer), so at the default a stalled Obsidian fails the call with `obsidian_timeout` before a typical MCP client's 60 s request timeout. | `30000` |
 | `OBSIDIAN_ENABLE_COMMANDS` | Enable `obsidian_list_commands` and `obsidian_execute_command`. Commands are opaque and can be destructive. | `false` |
 | `OBSIDIAN_READ_PATHS` | Comma-separated folder allowlist for reads. See [Path policy](#path-policy). | unset (full vault) |
 | `OBSIDIAN_WRITE_PATHS` | Comma-separated folder allowlist for writes. See [Path policy](#path-policy). | unset (the read scope, or the full vault without one) |
@@ -289,7 +317,8 @@ Four optional env vars limit which vault paths the tools can touch. Unset, reads
 | No writes anywhere | `OBSIDIAN_READ_ONLY=true` |
 
 - Matching is by prefix, recursive, and case-insensitive. Entries are normalized the way a path reaches the plugin: `\` becomes `/`, repeated and trailing slashes collapse, `.` segments drop, and names are compared in Unicode NFC, so `journal//therapy` and `./private` cover the folders they name. Request paths get the same slash, case, and NFC folding, so `notes//private/x.md` or an NFD spelling of a denied name is refused like the plain one. An entry naming the vault root (`.`, `./`) fails startup. Write paths are also readable.
-- `OBSIDIAN_DENY_PATHS` wins over both allowlists, write-implies-read included: a denied path is neither readable nor writable, and it is left out of listings, search hits, and tag counts. An allow entry inside a deny entry grants nothing, and the startup log warns about it.
+- `OBSIDIAN_DENY_PATHS` wins over both allowlists, write-implies-read included: a denied path is neither readable nor writable, and it is left out of listings, search hits, and tag counts. An allow entry inside a deny entry grants nothing, and the startup log warns about it. An entry covers every spelling the filesystem can treat as the same name: letter case, full Unicode case folding (`Strasse` also denies `Straße`), composed and decomposed accents, and a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders.
+- `obsidian_move_note` is disabled when any path list is set, or under `OBSIDIAN_READ_ONLY`, because Obsidian rewrites links in any note of the vault.
 - `OBSIDIAN_READ_ONLY=true` removes every write tool and the command-palette pair from `tools/list`, including `obsidian_manage_frontmatter` and `obsidian_manage_tags` (so their `get` / `list` go too). `obsidian_open_in_ui` still opens existing files but won't create one.
 - A denial fails with `path_forbidden`, echoing the active scope in `data.activeScope` and the recovery hint. A path the deny list withholds fails with subreason `denied_path` instead, which carries no `activeScope` and names `OBSIDIAN_DENY_PATHS` but none of its entries; a path outside an allowlist reports `outside_read_paths` or `outside_write_paths` even when it is also denied. A denial on an `active` or `periodic` target names the target (`(active file)`, `daily note for 2026-10-01`), not the note it resolved to. `obsidian_list_notes` lists only readable entries plus the folders leading to the scope, so a nested scope can be browsed to from the root; a denied folder never appears, even on the way to an allow entry.
 - Under `OBSIDIAN_READ_PATHS` or `OBSIDIAN_DENY_PATHS`, searches return readable notes only. With neither set, a JSONLogic tree goes to the plugin unchanged; with either:

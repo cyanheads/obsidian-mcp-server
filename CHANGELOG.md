@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.11.0](changelog/3.11.x/3.11.0.md) — 2026-12-26 · ⚠️ Breaking · 🛡️ Security
+
+New obsidian_move_note tool, backlinks, and rename and delete for headings, blocks, and properties. Parallel edits to one note all land, property edits touch only their own lines, binary and non-UTF-8 files are refused instead of damaged, and deny paths cover every spelling.
+
 ## [3.10.1](changelog/3.10.x/3.10.1.md) — 2026-12-15
 
 Compact list_notes cursors, paginated obsidian_list_commands, pre-read write gating, 40005 frontmatter error classification, and tag, block-read, and filter fixes.

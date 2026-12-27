@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "obsidian-mcp-server",
-  "version": "3.10.1",
+  "version": "3.11.0",
   "description": "Read, write, search, and surgically edit Obsidian vault notes, tags, and frontmatter via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
@@ -70,7 +70,7 @@
     },
     "OBSIDIAN_REQUEST_TIMEOUT_MS": {
       "title": "Request Timeout (ms)",
-      "description": "Milliseconds one request attempt may take before it fails with obsidian_timeout; GET, PUT, and DELETE retry it, and all the requests of one tool call share a 45 s budget, or this value when it is longer. Default: 30000.",
+      "description": "Milliseconds one request attempt may take before it fails with obsidian_timeout; GET, HEAD, PUT, and DELETE retry it, and all the requests of one tool call share a 45 s budget, or this value when it is longer. Default: 30000.",
       "type": "string",
       "required": false,
       "default": ""
@@ -84,21 +84,21 @@
     },
     "OBSIDIAN_READ_PATHS": {
       "title": "Read Path Allowlist",
-      "description": "Comma-separated vault-relative folder allowlist for reads. Unset = full vault. Example: 'public/,projects/'.",
+      "description": "Comma-separated vault-relative folder allowlist for reads. Unset = full vault. Example: 'public/,projects/'. Setting it disables obsidian_move_note.",
       "type": "string",
       "required": false,
       "default": ""
     },
     "OBSIDIAN_WRITE_PATHS": {
       "title": "Write Path Allowlist",
-      "description": "Comma-separated vault-relative folder allowlist for writes. Unset = full vault, or the read scope when reads are restricted; paths in OBSIDIAN_DENY_PATHS stay denied. Example: 'projects/,scratch/'.",
+      "description": "Comma-separated vault-relative folder allowlist for writes. Unset = full vault, or the read scope when reads are restricted; paths in OBSIDIAN_DENY_PATHS stay denied. Example: 'projects/,scratch/'. Setting it disables obsidian_move_note.",
       "type": "string",
       "required": false,
       "default": ""
     },
     "OBSIDIAN_DENY_PATHS": {
       "title": "Denied Paths",
-      "description": "Comma-separated vault-relative paths withheld from reads and writes, overriding both allowlists. Unset = nothing denied. Example: 'private/,journal/therapy/'.",
+      "description": "Comma-separated vault-relative paths withheld from reads and writes, overriding both allowlists. An entry covers every spelling the filesystem can treat as the same name: letter case, full Unicode case folding (`Strasse` also denies `Straße`), composed and decomposed accents, and a no-break space for a space. Names that match this way are denied together even where the filesystem keeps them as two folders. Unset = nothing denied. Example: 'private/,journal/therapy/'. Setting it disables obsidian_move_note.",
       "type": "string",
       "required": false,
       "default": ""
