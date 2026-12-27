@@ -87,7 +87,7 @@ export const obsidianAppendToNote = tool('obsidian_append_to_note', {
       reason: 'conflict',
       thrownBy: 'service',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Append to a frontmatter field, or whole-file append to a file that Obsidian does not index or that opens with a byte-order mark: another program kept changing it, or an attempt at the write failed without saying whether it applied and the file has changed since. The message says which.',
+      when: 'Append to a frontmatter field, or to a block this server edits itself, such as a nested list item, or whole-file append to a file that Obsidian does not index or that opens with a byte-order mark: another program kept changing it, or an attempt at the write failed without saying whether it applied and the file has changed since. The message says which.',
       recovery:
         'Read the note with obsidian_get_note to see what it holds, then repeat the call only if the content is not in it.',
     },

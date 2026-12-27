@@ -1284,8 +1284,8 @@ export class ObsidianService {
    * Write one section of a note that exists, and report the note's size on
    * either side. The plugin applies a heading or block write (`patchNote`). A
    * property is changed here (`editProperty`) and the note written back, since
-   * the plugin rewrites the whole YAML block for one, so that write can also
-   * fail `conflict`.
+   * the plugin rewrites the whole YAML block for one, as is a block the plugin
+   * would edit wrongly (`#patchBlock`), so those writes can also fail `conflict`.
    */
   async writeSection(
     ctx: Context,

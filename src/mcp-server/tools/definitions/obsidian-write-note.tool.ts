@@ -95,7 +95,7 @@ export const obsidianWriteNote = tool('obsidian_write_note', {
       reason: 'conflict',
       thrownBy: 'service',
       code: JsonRpcErrorCode.Conflict,
-      when: 'A first attempt at a create failed without saying whether it applied, and the path now holds different content. Or `section` named a frontmatter field and another program kept changing the note, or left it changed after an attempt that did not say whether it applied. The message says which.',
+      when: 'A first attempt at a create failed without saying whether it applied, and the path now holds different content. Or `section` named a frontmatter field, or a block this server edits itself, such as a nested list item, and another program kept changing the note, or left it changed after an attempt that did not say whether it applied. The message says which.',
       recovery:
         'Read the note with obsidian_get_note to see what it holds, then repeat the call only if the change is not in it.',
     },
