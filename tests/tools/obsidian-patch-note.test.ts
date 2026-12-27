@@ -17,6 +17,7 @@ import {
   servePluginVersion,
   setupHarness,
 } from '../helpers.js';
+import { installNoteVault } from '../note-vault.js';
 
 const harness = setupHarness();
 
@@ -33,8 +34,11 @@ const lowerKeys = (headers: Record<string, string>): Record<string, string> =>
 describe('obsidian_patch_note', () => {
   it('PATCHes with the requested operation and reports both sizes (plugin v4.x headers)', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(800));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(800));
     servePluginVersion(pool, '4.2.0');
+    pool
+      .intercept({ path: '/vault/Note.md', method: 'GET' })
+      .reply(200, noteJson('Note.md', 'a block ^abc123\n'));
 
     let seenHeaders: Record<string, string> = {};
     let seenBody = '';
@@ -78,7 +82,7 @@ describe('obsidian_patch_note', () => {
    */
   it('echoes the resolved heading path when a bare leaf was expanded', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     servePluginVersion(pool, '5.2.0');
     pool
       .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -129,7 +133,7 @@ describe('obsidian_patch_note', () => {
     ],
   ] as const)('%s, on both surfaces (plugin v5.x)', async (_l, operation, note, shape) => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(40));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(40));
     servePluginVersion(pool, '5.2.0');
     pool
       .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -176,7 +180,7 @@ describe('obsidian_patch_note', () => {
 
   it('surfaces an ambiguous bare leaf as a Conflict naming every candidate', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     servePluginVersion(pool, '5.2.0');
     pool
       .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -204,7 +208,7 @@ describe('obsidian_patch_note', () => {
 
   it('carries a repeated heading path to both wire surfaces as ambiguous_section', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
     // # Root / ## Dup / ## Dup
     servePluginVersion(pool, '5.2.0');
     pool
@@ -239,7 +243,7 @@ describe('obsidian_patch_note', () => {
 
   it('refuses a heading write below a repeated link definition, on both surfaces, before any PATCH', async () => {
     const pool = harness.current().pool;
-    pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(60));
+    pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(60));
     servePluginVersion(pool, '5.2.0');
     pool
       .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -275,9 +279,9 @@ describe('obsidian_patch_note', () => {
     expect(text).toContain('reason repeated_link_definition');
   });
 
-  it('throws note_missing (NotFound) from the pre-PATCH HEAD, before any PATCH', async () => {
+  it('throws note_missing (NotFound) from the read before the PATCH, before any PATCH', async () => {
     // No PATCH intercept — a write here would surface "No mock intercept".
-    harness.current().pool.intercept({ path: '/vault/Missing.md', method: 'HEAD' }).reply(404, '');
+    harness.current().pool.intercept({ path: '/vault/Missing.md', method: 'GET' }).reply(404, '');
 
     await expect(
       obsidianPatchNote.handler(
@@ -300,10 +304,10 @@ describe('obsidian_patch_note', () => {
     const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
       res.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
 
-    /** HEAD before the write, the version report, the 2.0 map, and the note for heading levels. */
+    /** The raw read before the write, the version report, the 2.0 map, and the note for heading levels. */
     function serveReads(content: string) {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+      pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
       servePluginVersion(pool, '5.2.0');
       pool
         .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -353,7 +357,7 @@ describe('obsidian_patch_note', () => {
 
     it('surfaces a heading the note lacks as section_target_missing with its recovery', async () => {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+      pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
       servePluginVersion(pool, '5.2.0');
       pool
         .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -384,8 +388,11 @@ describe('obsidian_patch_note', () => {
 
     it('surfaces preexisting content as content_preexists', async () => {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+      pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
       servePluginVersion(pool, '5.2.0');
+      pool
+        .intercept({ path: '/vault/Note.md', method: 'GET' })
+        .reply(200, noteJson('Note.md', 'see more ^p1\n'));
       pool.intercept({ path: '/vault/Note.md', method: 'PATCH' }).reply(409, {
         message: 'Conflict\nthe target already contains the content to append',
         errorCode: 40900,
@@ -431,7 +438,7 @@ describe('obsidian_patch_note', () => {
 
     it('names the note-level append for a top-level section, which has no parent', async () => {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+      pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
       servePluginVersion(pool, '5.2.0');
       pool
         .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -458,7 +465,7 @@ describe('obsidian_patch_note', () => {
 
     it('surfaces a rejected table-row patch as patch_rejected with the declared recovery', async () => {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(300));
+      pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(300));
       servePluginVersion(pool, '5.2.0');
       pool
         .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -493,7 +500,7 @@ describe('obsidian_patch_note', () => {
 
     it('edits a unique heading under a repeated ancestor without leaking U+FC750 to either surface', async () => {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(40));
+      pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(40));
       servePluginVersion(pool, '5.2.0');
       pool
         .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -529,7 +536,7 @@ describe('obsidian_patch_note', () => {
 
     it('refuses createTargetIfMissing under a repeated ancestor on both surfaces before any PATCH', async () => {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/Note.md', method: 'HEAD' }).reply(200, '', cl(40));
+      pool.intercept({ path: '/vault/Note.md', method: 'GET' }).reply(200, 'x'.repeat(40));
       servePluginVersion(pool, '5.2.0');
       pool
         .intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -563,8 +570,12 @@ describe('obsidian_patch_note', () => {
   describe('frontmatter_invalid on upstream HTTP 400 errorCode 40005 (#195)', () => {
     it('surfaces frontmatter_invalid with declared recovery on both wire surfaces', async () => {
       const pool = harness.current().pool;
-      pool.intercept({ path: '/vault/BrokenYaml.md', method: 'HEAD' }).reply(200, '', cl(40));
+      const note = '---\na: [\n---\na block ^b\n';
+      pool.intercept({ path: '/vault/BrokenYaml.md', method: 'GET' }).reply(200, note);
       servePluginVersion(pool, '5.6.0');
+      pool
+        .intercept({ path: '/vault/BrokenYaml.md', method: 'GET' })
+        .reply(200, noteJson('BrokenYaml.md', note));
       pool.intercept({ path: '/vault/BrokenYaml.md', method: 'PATCH' }).reply(400, {
         errorCode: 40005,
         message: 'Document frontmatter could not be parsed.',
@@ -572,10 +583,9 @@ describe('obsidian_patch_note', () => {
 
       const res = await runToolContract(obsidianPatchNote, {
         target: { type: 'path', path: 'BrokenYaml.md' },
-        section: { type: 'frontmatter', target: 'status' },
+        section: { type: 'block', target: 'b' },
         operation: 'replace',
-        content: '"at-risk"',
-        contentType: 'json',
+        content: 'at risk',
       });
 
       expect(res.isError).toBe(true);
@@ -596,5 +606,348 @@ describe('obsidian_patch_note', () => {
       expect(text).toContain(declared!.recovery);
       expect(text).not.toContain('Document frontmatter could not be parsed.');
     });
+  });
+});
+
+describe('obsidian_patch_note / calls sharing a note', () => {
+  it('two patches sent at once both land, with sizes that follow on from each other', async () => {
+    const vault = installNoteVault({ 'N.md': '---\nz: 0\n---\n' }, { plugin: '5.4.0' });
+    const results = await Promise.all(
+      ['a', 'b'].map((key) =>
+        runToolContract(obsidianPatchNote, {
+          target: { type: 'path', path: 'N.md' },
+          section: { type: 'frontmatter', target: key },
+          operation: 'replace',
+          content: '1',
+          contentType: 'json',
+          patchOptions: { createTargetIfMissing: true },
+        }),
+      ),
+    );
+    expect(results.map((r) => r.structuredContent)).toMatchObject([
+      { previousSizeInBytes: 13, currentSizeInBytes: 18 },
+      { previousSizeInBytes: 18, currentSizeInBytes: 23 },
+    ]);
+    expect(vault.text('N.md')).toBe('---\nz: 0\na: 1\nb: 1\n---\n');
+  });
+});
+
+describe('obsidian_patch_note / what the service writes itself', () => {
+  type Input = Parameters<typeof runToolContract<typeof obsidianPatchNote>>[1];
+  const patch = (extra: Pick<Input, 'content' | 'patchOptions' | 'section'>) =>
+    runToolContract(obsidianPatchNote, {
+      target: { type: 'path', path: 'N.md' },
+      operation: 'replace',
+      ...extra,
+    });
+  const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+    markdownText(res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'));
+
+  it('replaces a nested list item alone, and reports it on both surfaces', async () => {
+    const vault = installNoteVault({ 'N.md': '- a\n\t- b\n\t- c ^x\n- d\n' });
+    const res = await patch({ section: { type: 'block', target: 'x' }, content: '- c, done ^x' });
+    expect(vault.text('N.md')).toBe('- a\n\t- b\n\t- c, done ^x\n- d\n');
+    expect(vault.log.filter((line) => line.startsWith('PATCH'))).toEqual([]);
+    expect(res.structuredContent).toEqual({
+      path: 'N.md',
+      section: { type: 'block', target: 'x' },
+      operation: 'replace',
+      previousSizeInBytes: 21,
+      currentSizeInBytes: 27,
+    });
+    expect(textOf(res)).toContain('21 → 27 bytes');
+  });
+
+  it.each<[string, Input['section']]>([
+    ['a nested block', { type: 'block', target: 'x' }],
+    ['a property', { type: 'frontmatter', target: 'k' }],
+  ])(
+    'fails `conflict` with its recovery when the note keeps changing under %s',
+    async (_label, section) => {
+      const vault = installNoteVault({ 'N.md': '---\nk: 0\n---\n- a\n  - b ^x\n' });
+      let n = 0;
+      vault.before = ({ method }) => {
+        if (method === 'PUT') vault.outside('N.md', `---\nk: ${++n}\n---\n- a\n  - b ^x\n`);
+      };
+      const res = await patch({ section, content: 'new' });
+      expect(res.structuredContent).toMatchObject({ error: { data: { reason: 'conflict' } } });
+      const declared = obsidianPatchNote.errors?.find((e) => e.reason === 'conflict');
+      expect(textOf(res)).toContain(declared?.recovery as string);
+      expect(vault.text('N.md')).toBe(`---\nk: ${n}\n---\n- a\n  - b ^x\n`);
+    },
+  );
+
+  it('names the other spelling of a property it creates', async () => {
+    installNoteVault({ 'N.md': '---\nStatus: a\n---\n' });
+    const res = await patch({
+      section: { type: 'frontmatter', target: 'status' },
+      content: 'b',
+      patchOptions: { createTargetIfMissing: true },
+    });
+    expect((res.structuredContent as { notice?: string }).notice).toContain('Status');
+    expect(textOf(res)).toContain('Status');
+  });
+
+  it('says on both surfaces when a link to the block ID opens another block', async () => {
+    const vault = installNoteVault({ 'N.md': '- a\n  - b ^x\n\nc ^X\n' });
+    const res = await patch({ section: { type: 'block', target: 'x' }, content: '- d ^x' });
+    const notice =
+      'The note has `^x` more than once, letter case ignored. This write went to the block that `obsidian_get_note` returns for it, while a link to the ID opens the last one Obsidian indexes. To tell them apart, give one another ID with `obsidian_replace_in_note`.';
+    expect(res.structuredContent).toMatchObject({ section: { target: 'x' }, notice });
+    expect(res.content.map((b) => (b as { text?: string }).text ?? '').join('\n')).toContain(
+      notice,
+    );
+    expect(vault.text('N.md')).toBe('- a\n  - d ^x\n\nc ^X\n');
+  });
+
+  it('says nothing about a block ID the note has once', async () => {
+    installNoteVault({ 'N.md': 'a ^x\n\nb ^xy\n' });
+    const res = await patch({ section: { type: 'block', target: 'x' }, content: 'c ^x' });
+    expect(res.structuredContent).not.toHaveProperty('notice');
+  });
+});
+
+describe('obsidian_patch_note / rename and delete', () => {
+  type Input = Parameters<typeof runToolContract<typeof obsidianPatchNote>>[1];
+  type Result = Awaited<ReturnType<typeof runToolContract>>;
+  const change = (extra: Omit<Input, 'target'>) =>
+    runToolContract(obsidianPatchNote, { target: { type: 'path', path: 'N.md' }, ...extra });
+  const textOf = (res: Result) =>
+    markdownText(res.content.map((b) => (b as { text?: string }).text ?? '').join('\n'));
+  const errorOf = (res: Result) =>
+    (res.structuredContent as { error: { data: Record<string, unknown>; message: string } }).error;
+
+  const LOG = '# Log\n\n## Mon\n\n### Notes\n\na\n\n## Tue\n\n### Notes\n\n- b\n  - c ^c1\n';
+  const TUESDAY = { type: 'heading', target: 'Log::Tue::Notes' } as const;
+
+  it.each(['5.6.0', '5.4.0', '5.0.0', '4.0.3'] as const)(
+    'changes the one heading or block meant on plugin %s, without a PATCH',
+    async (plugin) => {
+      const vault = installNoteVault({ 'N.md': LOG }, { plugin });
+      const renamed = await change({ section: TUESDAY, operation: 'rename', content: 'Tasks' });
+      expect(renamed.structuredContent).toEqual({
+        path: 'N.md',
+        section: { type: 'heading', target: 'Log::Tue::Tasks' },
+        operation: 'rename',
+        previousSizeInBytes: 62,
+        currentSizeInBytes: 62,
+      });
+      expect(textOf(renamed)).toContain('Log::Tue::Tasks');
+      expect(vault.text('N.md')).toBe(LOG.replace(/### Notes(?=\n\n- b)/, '### Tasks'));
+
+      const item = await change({ section: { type: 'block', target: 'c1' }, operation: 'delete' });
+      expect(item.structuredContent).toEqual({
+        path: 'N.md',
+        section: { type: 'block', target: 'c1' },
+        operation: 'delete',
+        previousSizeInBytes: 62,
+        currentSizeInBytes: 52,
+      });
+      expect(textOf(item)).toContain('62 → 52 bytes');
+
+      await change({ section: { type: 'heading', target: 'Log::Tue' }, operation: 'delete' });
+      expect(vault.text('N.md')).toBe('# Log\n\n## Mon\n\n### Notes\n\na\n');
+      expect(vault.log.filter((line) => line.startsWith('PATCH'))).toEqual([]);
+    },
+  );
+
+  it('fails a repeated rename or delete, and leaves the note alone', async () => {
+    const vault = installNoteVault({ 'N.md': '# Notes\n\nx ^x\n\n# Log\n\n## Notes\n\ny\n' });
+    const calls = [
+      { section: { type: 'block', target: 'x' }, operation: 'rename', content: 'z' },
+      { section: { type: 'block', target: 'z' }, operation: 'delete' },
+      { section: { type: 'heading', target: 'Notes' }, operation: 'delete' },
+    ] as const;
+    for (const call of calls) {
+      expect((await change(call)).isError).toBeFalsy();
+      const after = vault.text('N.md');
+      const again = await change({
+        ...call,
+        patchOptions: { createTargetIfMissing: true, applyIfContentPreexists: true },
+      });
+      expect(errorOf(again).data.reason).toBe('section_target_missing');
+      expect(vault.text('N.md')).toBe(after);
+    }
+    expect(vault.text('N.md')).toBe('# Log\n\n## Notes\n\ny\n');
+  });
+
+  it('names the full paths a bare heading name could mean, on both surfaces', async () => {
+    const vault = installNoteVault({ 'N.md': LOG });
+    const res = await change({
+      section: { type: 'heading', target: 'Notes' },
+      operation: 'delete',
+    });
+    const { data } = errorOf(res);
+    expect(data).toMatchObject({
+      reason: 'section_target_missing',
+      candidates: ['Log::Mon::Notes', 'Log::Tue::Notes'],
+    });
+    const text = textOf(res);
+    expect(text).toContain('Log::Mon::Notes');
+    expect(text).toContain('Log::Tue::Notes');
+    expect(text).toContain('If this repeats a call that may already have applied');
+    expect(vault.text('N.md')).toBe(LOG);
+  });
+
+  it.each<[string, string, Omit<Input, 'target'>, string]>([
+    [
+      'a heading path the note has twice',
+      '# A\n\n# A\n',
+      { section: { type: 'heading', target: 'A' }, operation: 'rename', content: 'B' },
+      'ambiguous_section',
+    ],
+    [
+      'a block ID the note has twice',
+      'a ^x\n\nb ^x\n',
+      { section: { type: 'block', target: 'x' }, operation: 'delete' },
+      'ambiguous_section',
+    ],
+    [
+      'a name that reads back differently',
+      '# A\n',
+      { section: { type: 'heading', target: 'A' }, operation: 'rename', content: 'Learn #' },
+      'invalid_name',
+    ],
+    [
+      'an empty name',
+      '# A\n',
+      { section: { type: 'heading', target: 'A' }, operation: 'rename', content: '' },
+      'invalid_name',
+    ],
+    [
+      'a block that shares its lines',
+      '> a ^x\n',
+      { section: { type: 'block', target: 'x' }, operation: 'delete' },
+      'nested_block',
+    ],
+  ])('refuses %s, with a way on, and writes nothing', async (_shape, note, call, reason) => {
+    const vault = installNoteVault({ 'N.md': note });
+    const res = await change(call);
+    const { data } = errorOf(res);
+    expect(data).toMatchObject({ path: 'N.md', reason });
+    expect(textOf(res)).toContain((data.recovery as { hint: string }).hint);
+    expect(vault.log.filter((line) => !line.startsWith('GET'))).toEqual([]);
+  });
+
+  it.each<[string, Omit<Input, 'target'>, string]>([
+    ...(['append', 'prepend', 'replace', 'rename'] as const).map(
+      (operation): [string, Omit<Input, 'target'>, string] => [
+        `\`${operation}\` without \`content\``,
+        { section: { type: 'heading', target: 'A' }, operation },
+        'content_required',
+      ],
+    ),
+    [
+      '`delete` with `content`',
+      { section: { type: 'heading', target: 'A' }, operation: 'delete', content: 'a' },
+      'content_unexpected',
+    ],
+    [
+      '`delete` of a property',
+      { section: { type: 'frontmatter', target: 'k' }, operation: 'delete', content: 'a' },
+      'operation_unsupported',
+    ],
+    [
+      '`rename` of a property',
+      { section: { type: 'frontmatter', target: 'k' }, operation: 'rename', content: 'j' },
+      'operation_unsupported',
+    ],
+  ])('refuses %s before it reads the note', async (_call, call, reason) => {
+    const vault = installNoteVault({ 'N.md': '---\nk: 1\n---\n# A\n\na\n' });
+    const res = await change(call);
+    expect(errorOf(res).data.reason).toBe(reason);
+    const declared = obsidianPatchNote.errors?.find((e) => e.reason === reason);
+    expect(textOf(res)).toContain(declared?.recovery as string);
+    expect(vault.log).toEqual([]);
+  });
+
+  it('still clears a section with an empty replace, and takes an empty string on a delete', async () => {
+    const vault = installNoteVault({ 'N.md': '- a\n  - b ^x\n\nc ^y\n' });
+    const section = { type: 'block', target: 'x' } as const;
+    await change({ section, operation: 'replace', content: '' });
+    expect(vault.text('N.md')).toBe('- a\n   ^x\n\nc ^y\n');
+    await change({
+      section: { type: 'block', target: 'y' },
+      operation: 'delete',
+      content: '',
+      contentType: 'json',
+    });
+    expect(vault.text('N.md')).toBe('- a\n   ^x\n');
+  });
+
+  it('says so on both surfaces when it joins what was above and below', async () => {
+    const vault = installNoteVault({ 'N.md': '- a\n\nb ^x\n\n- c\n' });
+    const res = await change({ section: { type: 'block', target: 'x' }, operation: 'delete' });
+    expect(vault.text('N.md')).toBe('- a\n\n- c\n');
+    expect((res.structuredContent as { notice?: string }).notice).toContain(
+      'two lists with only a blank line between them are one list',
+    );
+    expect(textOf(res)).toContain('are one list, and indented text below a list is part of it');
+  });
+
+  it('says so on both surfaces when it takes one end of an Obsidian comment', async () => {
+    const vault = installNoteVault({ 'N.md': '# A\n\na\n\n%%\n# hidden\n%%\n\n# B\n' });
+    const res = await change({ section: { type: 'heading', target: 'A' }, operation: 'delete' });
+    expect(vault.text('N.md')).toBe('# hidden\n%%\n\n# B\n');
+    const said = 'The section held one end of an Obsidian comment';
+    expect((res.structuredContent as { notice?: string }).notice).toContain(said);
+    expect(textOf(res)).toContain(said);
+  });
+
+  it('says both when a delete cuts a comment and joins two lists', async () => {
+    installNoteVault({ 'N.md': '- a\n\n%% b ^x\n\n- c\n' });
+    const res = await change({ section: { type: 'block', target: 'x' }, operation: 'delete' });
+    const { notice } = res.structuredContent as { notice?: string };
+    expect(notice).toContain('two lists with only a blank line between them are one list');
+    expect(notice).toContain('one end of an Obsidian comment');
+  });
+
+  it('finds the section again when the note changed under the write', async () => {
+    const vault = installNoteVault({ 'N.md': '# A\n\na\n\n# B\n\nb\n' });
+    let puts = 0;
+    vault.before = ({ method }) => {
+      if (method !== 'PUT' || puts++ > 0) return;
+      vault.outside('N.md', '# New\n\nnew\n\n# A\n\na\n\n# B\n\nb\n');
+    };
+    const res = await change({ section: { type: 'heading', target: 'A' }, operation: 'delete' });
+    expect(vault.text('N.md')).toBe('# New\n\nnew\n\n# B\n\nb\n');
+    expect(res.structuredContent).toMatchObject({
+      previousSizeInBytes: 27,
+      currentSizeInBytes: 19,
+    });
+  });
+
+  it('sends nothing for a rename to the name a heading has', async () => {
+    const vault = installNoteVault({ 'N.md': '# A\n' });
+    const res = await change({
+      section: { type: 'heading', target: 'A' },
+      operation: 'rename',
+      content: '# A',
+    });
+    expect(res.structuredContent).toMatchObject({ previousSizeInBytes: 4, currentSizeInBytes: 4 });
+    expect(vault.log.filter((line) => line.startsWith('PUT'))).toEqual([]);
+  });
+});
+
+describe('obsidian_patch_note / `contentType: "json"` with content that is not JSON', () => {
+  it('fails `json_invalid`, saying how to write the value', async () => {
+    const vault = installNoteVault({ 'N.md': '---\nstatus: a\n---\n' });
+    const res = await runToolContract(obsidianPatchNote, {
+      target: { type: 'path', path: 'N.md' },
+      content: 'draft',
+      contentType: 'json',
+      section: { type: 'frontmatter', target: 'status' },
+      operation: 'replace',
+    });
+    const hint = obsidianPatchNote.errors?.find((e) => e.reason === 'json_invalid')?.recovery;
+    expect(hint).toContain('`"\\"draft\\""`');
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: '`content` is not valid JSON, so nothing was written.',
+        data: { path: 'N.md', reason: 'json_invalid', recovery: { hint } },
+      },
+    });
+    expect(vault.text('N.md')).toBe('---\nstatus: a\n---\n');
   });
 });
