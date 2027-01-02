@@ -43,7 +43,14 @@ export const obsidianManageFrontmatter = tool('obsidian_manage_frontmatter', {
         'Frontmatter field name. Matched exactly, letter case included: `Status` is not `status`. When the note has the name only in another letter case, `notice` names it.',
       ),
     value: z
-      .unknown()
+      .union([
+        z.string(),
+        z.number(),
+        z.boolean(),
+        z.array(z.unknown()),
+        z.record(z.string(), z.unknown()),
+        z.null(),
+      ])
       .optional()
       .describe(
         'Required when `operation` is `"set"`. JSON-typed value to write — strings, numbers, booleans, arrays, and objects all accepted.',
